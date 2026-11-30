@@ -44,8 +44,8 @@ textarea.plantilla{min-height:340px;font:.86rem/1.5 var(--f-num)}
 
 /* ---------- utilidades ---------- */
 const TIPOS_DOC={CC:"cédula de ciudadanía",CE:"cédula de extranjería",TI:"tarjeta de identidad",PA:"pasaporte",PT:"permiso por protección temporal"};
-const CONTRATO_LBL={indefinido:"Término indefinido",fijo:"Término fijo",obra_labor:"Obra o labor"};
-const CONTRATO_TXT={indefinido:"a término indefinido",fijo:"a término fijo",obra_labor:"por duración de la obra o labor"};
+const CONTRATO_LBL={indefinido:"Término indefinido",fijo:"Término fijo",obra_labor:"Obra o labor",servicios:"Prestación de servicios"};
+const CONTRATO_TXT={indefinido:"a término indefinido",fijo:"a término fijo",obra_labor:"por duración de la obra o labor",servicios:"de prestación de servicios"};
 const nombreEmp=e=>e?[e.primerNombre,e.segundoNombre,e.primerApellido,e.segundoApellido].filter(Boolean).join(" "):"";
 const empPor=id=>RH.emp.find(e=>e.id===id);
 const esServ=e=>e?.vinculacion==="servicios";
@@ -184,7 +184,7 @@ function pilaMes(mes){
 
 /* ---------- documentos: plantillas con campos entre llaves ---------- */
 const CAMPOS=[["nombre","Nombre completo del empleado"],["tipo_documento","Tipo de documento"],["documento","Número de documento"],["lugar_expedicion","Lugar de expedición"],["direccion","Dirección del empleado"],["telefono","Teléfono del empleado"],["correo","Correo del empleado"],
-  ["cargo","Cargo"],["salario","Salario en números"],["salario_letras","Salario en letras"],["tipo_contrato","Tipo de contrato"],["fecha_ingreso","Fecha de ingreso"],["fecha_fin","Fecha de terminación pactada"],["duracion","Duración del contrato"],["obra","Obra o labor contratada"],["lugar_trabajo","Lugar de trabajo"],["jornada","Jornada"],["periodo_pago","Forma de pago"],["vinculo","Frase «labora desde…»"],
+  ["cargo","Cargo"],["salario","Salario en números"],["salario_letras","Salario en letras"],["tipo_contrato","Tipo de contrato"],["fecha_ingreso","Fecha de ingreso"],["fecha_fin","Fecha de terminación pactada"],["duracion","Duración del contrato"],["obra","Obra o labor contratada"],["plazo","Plazo (prestación de servicios)"],["lugar_trabajo","Lugar de trabajo"],["jornada","Jornada"],["periodo_pago","Forma de pago"],["vinculo","Frase «labora desde…»"],
   ["empresa","Razón social de la empresa"],["nit_empresa","NIT de la empresa"],["direccion_empresa","Dirección de la empresa"],["ciudad","Ciudad"],["telefono_empresa","Teléfono de la empresa"],["representante","Representante legal"],["documento_representante","Cédula del representante"],["firmante","Quien firma"],["cargo_firmante","Cargo de quien firma"],
   ["fecha_hoy","Fecha de hoy"],["fecha_desde","Desde (suspensión)"],["fecha_hasta","Hasta (suspensión)"],["dias","Días de suspensión"],["fecha_reintegro","Fecha de reintegro"],["fecha_retiro","Último día de trabajo"],["motivo","Causa o motivo"],["dirigido_a","A quién va dirigido"]];
 const CAMPO_LBL=Object.fromEntries(CAMPOS);
@@ -232,6 +232,27 @@ const PLANT={
   contrato_obra_labor:{l:"Contrato por obra o labor",cuerpo:contrato("Contrato individual de trabajo por duración de la obra o labor",
     "El presente contrato se celebra por el tiempo que dure la realización de la siguiente obra o labor: {{obra}}. Inicia el {{fecha_ingreso}} y terminará cuando la obra o labor contratada finalice, lo cual EL EMPLEADOR comunicará por escrito a EL TRABAJADOR.",
     "Las partes acuerdan un período de prueba de dos (2) meses, durante el cual cualquiera de ellas podrá dar por terminado el contrato sin previo aviso.")},
+  contrato_servicios:{l:"Contrato de prestación de servicios",cuerpo:`# Contrato de prestación de servicios
+
+Entre los suscritos, **{{empresa}}**, identificada con NIT {{nit_empresa}}, con domicilio en {{ciudad}}, representada legalmente por {{representante}}, identificado(a) con cédula de ciudadanía número {{documento_representante}}, quien en adelante se denominará EL CONTRATANTE, y **{{nombre}}**, identificado(a) con {{tipo_documento}} número {{documento}} expedida en {{lugar_expedicion}}, con domicilio en {{direccion}}, quien en adelante se denominará EL CONTRATISTA, acuerdan celebrar el presente contrato de prestación de servicios, que se rige por las normas civiles y comerciales y por las siguientes cláusulas:
+
+**PRIMERA. Objeto.** EL CONTRATISTA se obliga a prestar a EL CONTRATANTE sus servicios como **{{cargo}}**, de manera independiente, con sus propios medios y con plena autonomía técnica y administrativa.
+
+**SEGUNDA. Honorarios y forma de pago.** EL CONTRATANTE pagará a EL CONTRATISTA honorarios mensuales de \${{salario}} ({{salario_letras}}), pagaderos por quincenas vencidas, previa presentación de la cuenta de cobro o factura.
+
+**TERCERA. Plazo.** {{plazo}}
+
+**CUARTA. Naturaleza del contrato.** Este contrato es de carácter civil y no genera relación laboral entre las partes. En consecuencia, EL CONTRATISTA no tendrá derecho al pago de salarios, prestaciones sociales ni auxilio de transporte, no se le harán descuentos de salud ni pensión, y no estará sujeto a subordinación ni a horario de trabajo.
+
+**QUINTA. Obligaciones de EL CONTRATISTA.** Cumplir el objeto con calidad y oportunidad, guardar reserva sobre la información de EL CONTRATANTE, de sus clientes y de sus proveedores, y cuidar los bienes que se le entreguen para la ejecución del contrato.
+
+**SEXTA. Terminación.** El contrato terminará por vencimiento del plazo, por mutuo acuerdo, por incumplimiento de cualquiera de las partes o por decisión de cualquiera de ellas, dando aviso por escrito a la otra con no menos de quince (15) días de anticipación.
+
+**SÉPTIMA. Integridad.** Este documento contiene la totalidad del acuerdo entre las partes y reemplaza cualquier acuerdo verbal o escrito anterior. Toda modificación deberá constar por escrito.
+
+Para constancia, se firma en {{ciudad}}, el {{fecha_hoy}}, en dos (2) ejemplares del mismo tenor.
+
+[[FIRMAS_SERVICIOS]]`},
   certificado:{l:"Certificado laboral",cuerpo:`# Certificación laboral
 
 **{{empresa}}**, identificada con NIT {{nit_empresa}},
@@ -311,7 +332,7 @@ Firmo en {{ciudad}}, el {{fecha_hoy}}.
 [[FIRMA_TRABAJADOR]]`},
 };
 const DOCS={
-  contrato:{l:"Contrato de trabajo",d:"Se arma solo según el tipo de contrato del empleado: indefinido, fijo u obra o labor.",plant:e=>"contrato_"+(PLANT["contrato_"+e?.tipoContrato]?e.tipoContrato:"indefinido"),campos:[]},
+  contrato:{l:"Contrato de trabajo",d:"Se arma solo según el tipo de contrato del empleado: indefinido, fijo, obra o labor, o prestación de servicios.",plant:e=>esServ(e)?"contrato_servicios":"contrato_"+(PLANT["contrato_"+e?.tipoContrato]?e.tipoContrato:"indefinido"),campos:[]},
   certificado:{l:"Certificado laboral",d:"Constancia de cargo, fecha de ingreso, tipo de contrato y salario.",plant:()=>"certificado",campos:[["dirigido_a","A quién va dirigido","text","A quien interese"]]},
   suspension:{l:"Suspensión del contrato",d:"Notifica al empleado las fechas y la causa de la suspensión.",plant:()=>"suspension",campos:[["fecha_desde","Suspendido desde","date"],["fecha_hasta","Suspendido hasta","date"],["motivo","Causa de la suspensión","textarea"]]},
   finalizacion:{l:"Notificación de finalización",d:"Preaviso de que no se renueva un contrato a término fijo. Debe entregarse mínimo 30 días antes.",plant:()=>"finalizacion",campos:[["fecha_fin","Fecha en que termina el contrato","date"]]},
@@ -326,6 +347,7 @@ function valores(e,x){
   if(e){const sal=salarioEn(e,e.fechaRetiro&&e.fechaRetiro<hf?e.fechaRetiro:hf);
     Object.assign(v,{nombre:nombreEmp(e),tipo_documento:TIPOS_DOC[e.tipoDoc]||e.tipoDoc||"",documento:e.documento||"",lugar_expedicion:e.expedicion||"",direccion:e.direccion||"",telefono:e.telefono||"",correo:e.correo||"",
       cargo:e.cargo||"",salario:numF.format(sal),salario_letras:sal?pesosLetras(sal):"",tipo_contrato:CONTRATO_TXT[e.tipoContrato]||"",fecha_ingreso:fechaLarga(e.fechaIngreso),fecha_fin:fechaLarga(e.fechaFin),duracion:duracion(e.fechaIngreso,e.fechaFin),obra:e.obra||"",
+      plazo:e.fechaFin?`El presente contrato tiene un plazo de ${duracion(e.fechaIngreso,e.fechaFin)}, contado desde el ${fechaLarga(e.fechaIngreso)} hasta el ${fechaLarga(e.fechaFin)}, y podrá prorrogarse por acuerdo escrito entre las partes.`:`El presente contrato inicia el ${fechaLarga(e.fechaIngreso)} y estará vigente hasta que cualquiera de las partes lo dé por terminado en los términos de la cláusula sexta.`,
       lugar_trabajo:e.lugarTrabajo||[E.direccion,E.ciudad].filter(Boolean).join(", "),jornada:e.jornada||"la jornada máxima legal, en el horario que fije EL EMPLEADOR",periodo_pago:"pagadero por quincenas vencidas",
       fecha_retiro:fechaLarga(e.fechaRetiro),motivo:e.motivoRetiro||"",
       vinculo:e.fechaRetiro&&e.fechaRetiro<hf?`laboró en esta empresa desde el ${fechaLarga(e.fechaIngreso)} hasta el ${fechaLarga(e.fechaRetiro)}`:`labora en esta empresa desde el ${fechaLarga(e.fechaIngreso)}`})}
@@ -342,6 +364,7 @@ function cuerpoDoc(texto,v){
   const idTrab=[v.tipo_documento,v.documento].filter(Boolean).join(" ");
   const html=String(texto||"").replace(/\r/g,"").split(/\n\s*\n/).map(b=>b.trim()).filter(Boolean).map(b=>{
     if(b==="[[FIRMAS]]")return tabla(firma(v.firmante,v.cargo_firmante,v.empresa,"EL EMPLEADOR")+firma(v.nombre,idTrab,"EL TRABAJADOR"));
+    if(b==="[[FIRMAS_SERVICIOS]]")return tabla(firma(v.firmante,v.cargo_firmante,v.empresa,"EL CONTRATANTE")+firma(v.nombre,idTrab,"EL CONTRATISTA"));
     if(b==="[[FIRMA_EMPRESA]]")return tabla(firma(v.firmante,v.cargo_firmante,v.empresa)+"<td></td>");
     if(b==="[[FIRMA_TRABAJADOR]]")return tabla(firma(v.nombre,idTrab)+"<td></td>");
     if(b==="[[RECIBIDO]]")return tabla(firma(v.nombre,idTrab,"Recibí la presente comunicación","Fecha: ____________________")+"<td></td>");
@@ -572,9 +595,15 @@ function formEmpleado(e){
     const el=o.sel?h("select",{id:"em-"+k},o.sel.map(([v,t])=>h("option",{value:v,selected:val===v?true:null},t))):h("input",{id:"em-"+k,type:o.type||"text",value:val,placeholder:o.ph||null,inputmode:o.num?"decimal":null,autocomplete:"off"});
     I[k]=el;return campo(l,el,o.req,o.ayuda)};
   const cFin=F("fechaFin","Fecha en que termina el contrato",{type:"date",req:1}),cObra=F("obra","Obra o labor contratada",{req:1,ph:"Ej. Instalación de redes del proyecto Torre Norte"});
-  const tipoC=F("tipoContrato","Tipo de contrato",{req:1,def:"indefinido",sel:Object.entries(CONTRATO_LBL)});
-  const ver=()=>{cFin.hidden=I.tipoContrato.value!=="fijo";cObra.hidden=I.tipoContrato.value!=="obra_labor";cObra.style.gridColumn="1/-1"};
-  I.tipoContrato.addEventListener("change",ver);ver();
+  const tipoC=F("tipoContrato","Tipo de contrato",{req:1,def:esServ(e)?"servicios":"indefinido",sel:Object.entries(CONTRATO_LBL)});
+  let secSS=null;
+  const ver=()=>{const t=I.tipoContrato.value;cFin.hidden=t!=="fijo"&&t!=="servicios";cObra.hidden=t!=="obra_labor";cObra.style.gridColumn="1/-1";if(secSS)secSS.hidden=t==="servicios"};
+  /* el tipo de contrato y el tipo de vinculación van de la mano: prestación de servicios en uno es prestación de servicios en el otro */
+  const sync=desde=>{const v=I.vinculacion,t=I.tipoContrato;if(!v)return;
+    if(desde==="tipo")v.value=t.value==="servicios"?"servicios":"nomina";
+    else if(v.value==="servicios")t.value="servicios";else if(t.value==="servicios")t.value="indefinido";
+    ver()};
+  I.tipoContrato.addEventListener("change",()=>sync("tipo"));ver();
   const gen=nuevo?h("input",{type:"checkbox",id:"em-generar",checked:true}):null;
   const btn=h("button",{class:"pri",type:"submit"},nuevo?"Guardar empleado":"Guardar cambios");
   const sec=(t,...c)=>h("div",{class:"stack sec-form"},h("h3",null,t),h("div",{class:"cols3"},c));
@@ -584,7 +613,10 @@ function formEmpleado(e){
     const req=[["primerNombre","el primer nombre"],["primerApellido","el primer apellido"],["documento","el número de documento"],["cargo","el cargo"]];
     for(const [k,l] of req)if(!d[k]){I[k].focus();return mal("Falta "+l+".")}
     if(!d.salario)return mal("Escribe el salario mensual.");
-    if(d.tipoContrato==="fijo"){if(!d.fechaFin)return mal("Indica la fecha en que termina el contrato a término fijo.");if(d.fechaFin<=d.fechaIngreso)return mal("La fecha de terminación debe ser posterior a la fecha de ingreso.")}else d.fechaFin="";
+    if(d.tipoContrato==="servicios")d.vinculacion="servicios";else if(d.vinculacion==="servicios")d.tipoContrato="servicios";
+    if(d.tipoContrato==="fijo"){if(!d.fechaFin)return mal("Indica la fecha en que termina el contrato a término fijo.");if(d.fechaFin<=d.fechaIngreso)return mal("La fecha de terminación debe ser posterior a la fecha de ingreso.")}
+    else if(d.tipoContrato==="servicios"){if(d.fechaFin&&d.fechaIngreso&&d.fechaFin<=d.fechaIngreso)return mal("La fecha de terminación debe ser posterior a la fecha de ingreso.")}
+    else d.fechaFin="";
     if(d.tipoContrato==="obra_labor"){if(!d.obra)return mal("Describe la obra o labor contratada.")}else d.obra="";
     if(RH.emp.some(x=>x.id!==e?.id&&soloNum(x.documento)===soloNum(d.documento)))return mal("Ya existe un empleado con ese número de documento.");
     btn.disabled=true;btn.textContent="Guardando…";const at=nowISO();
@@ -609,11 +641,12 @@ function formEmpleado(e){
       F("salario","Salario mensual",{req:1,num:1,ph:String(p.smmlv),ayuda:nuevo?`Salario mínimo vigente: ${fmt(p.smmlv)}`:"Para un aumento usa Novedades → Cambio de salario: así queda la fecha desde la que rige."}),
       F("auxilioNoSalarial","Auxilio no salarial fijo (mensual)",{num:1,ph:"0",ayuda:"Si cada quincena se le paga un auxilio no constitutivo de salario, escribe el valor del mes. Sale en el desprendible y no suma a salud ni pensión."}),
       F("lugarTrabajo","Lugar de trabajo",{ph:"Si se deja vacío, la sede de la empresa"}),F("jornada","Jornada u horario",{ph:"Opcional. Ej. lunes a viernes de 8 a. m. a 5 p. m."}),cObra),
-    sec("Seguridad social",F("eps","EPS (salud)"),F("afp","Fondo de pensiones"),F("cesantias","Fondo de cesantías"),F("arl","ARL"),
+    secSS=sec("Seguridad social",F("eps","EPS (salud)"),F("afp","Fondo de pensiones"),F("cesantias","Fondo de cesantías"),F("arl","ARL"),
       F("riesgo","Clase de riesgo ARL",{def:"1",sel:[["1","I · mínimo (oficina)"],["2","II · bajo"],["3","III · medio"],["4","IV · alto"],["5","V · máximo"]]}),F("caja","Caja de compensación")),
     sec("Cuenta para el pago",F("banco","Banco"),F("tipoCuenta","Tipo de cuenta",{def:"Ahorros",sel:[["Ahorros","Ahorros"],["Corriente","Corriente"],["Billetera","Billetera digital (Nequi, Daviplata)"],["Efectivo","Pago en efectivo"]]}),F("numeroCuenta","Número de cuenta")),
     nuevo?h("label",{class:"row",for:"em-generar",style:"gap:8px"},gen,h("span",null,h("strong",null,"Generar los documentos de ingreso al guardar")," (contrato y autorización de datos)")):null,
     msg,h("div",{class:"row"},btn));
+  I.vinculacion.addEventListener("change",()=>sync("vinc"));sync("vinc");
   cerrar=abrirModal(nuevo?"Nuevo empleado":"Editar a "+nombreEmp(e),form,{ancho:900});
 }
 function retirar(e){
