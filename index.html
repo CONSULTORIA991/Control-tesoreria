@@ -513,6 +513,7 @@ const TABS=[
   {id:"resumen",mod:"conc",label:"Resumen",roles:["admin","banco","consulta"]},
   {id:"pagos",mod:"conc",label:"Pagos",roles:["admin","pagos"]},
   {id:"ingresos",mod:"conc",label:"Ingresos",roles:["admin","ingresos"]},
+  {id:"facturas",mod:"conc",label:"Facturas",roles:["admin","ingresos","consulta"]},
   {id:"banco",mod:"conc",label:"Banco",roles:["admin","banco"]},
   {id:"pendientes",mod:"conc",label:"Pendientes",roles:["admin","pagos"]},
   {id:"reportes",mod:"inf",label:"Informes",roles:["admin","banco","consulta"]},
@@ -1284,6 +1285,274 @@ VIEWS.ingresos={
       h("tbody",null,l.map(p=>h("tr",{class:"click",onclick:()=>verRegistro("ingreso",p)},h("td",null,fmtF(p.fecha)),h("td",null,p.tercero),h("td",null,p.descripcion,notaOrig(p)),h("td",{class:"v"},fmt(p.valor)),
         h("td",null,p.anulado?h("span",{class:"chip bad"},"Anulado"):S.conc.recMov.has(p.id)?h("span",{class:"chip ok"},"Conciliado"):h("span",{class:"chip neu"},"Pendiente")),h("td",{class:"small"},nombre(p.createdBy),h("div",{class:"muted"},fmtFH(p.createdAt))))))))
       :tablaVacia("Todavía no hay ingresos registrados este mes."));
+  }
+};
+
+/* ---- Facturas electrónicas de venta: cartera por cliente ----
+   Las facturas se guardan en conc_config (id «fac_…», tipo «factura»), así no hay que tocar la base de datos.
+   Cada ingreso del cliente (desde la fecha de su primera factura) abona a la factura más antigua que tenga saldo.
+   Desde el detalle del cliente un ingreso se puede mandar a otra factura o marcar como «no es pago de factura» (campo «factura» del ingreso). */
+const nitBase=s=>{s=String(s||"");const m=s.match(/^\s*([\d.\s]+?)\s*-\s*\d\s*$/);let d=(m?m[1]:s).replace(/\D/g,"");if(d.length===10&&/^[89]/.test(d))d=d.slice(0,9);return d};
+const ING_NO_FACTURA=/prestamo|interes|reversion|reintegro|rendimiento|traslado/;
+const FAC={facs:[],ings:[],ok:{f:false,i:false},sub:false,cargando:null,propios:{nits:[],palabras:[]}};
+function analizarFactura(texto,propios){
+  const L=String(texto||"").split(/\r?\n/).map(s=>s.replace(/[|_]/g," ").replace(/\s+/g," ").trim()).filter(Boolean),tx=L.join("\n");
+  const out={numero:null,fecha:null,vence:null,cliente:null,nit:null,total:null};
+  const prop=new Set((propios?.nits||[]).map(nitBase).filter(Boolean)),pal=propios?.palabras||[];
+  const esNuestro=l=>pal.some(w=>pegado(l).includes(w));
+  /* número */
+  const NUM="([A-Z]{0,6}\\s?-?\\s?\\d{1,10})";
+  for(const r of [new RegExp("factura\\s+(?:electr[oó]nica\\s+)?de\\s+venta\\s*(?:electr[oó]nica\\s*)?(?:no\\.?|n[°º]\\.?|n[uú]mero|nro\\.?|#)?\\s*[:.]?\\s*"+NUM,"i"),
+    new RegExp("\\b(?:factura|fe|fv)\\s*(?:no\\.?|n[°º]\\.?|n[uú]mero|nro\\.?|#)\\s*[:.]?\\s*"+NUM,"i"),
+    new RegExp("\\bn[uú]mero\\s+(?:de\\s+)?(?:la\\s+)?factura\\s*[:.]?\\s*"+NUM,"i"),
+    new RegExp("^\\s*(?:no\\.?|n[°º]\\.?|nro\\.?)\\s*[:.]?\\s*"+NUM+"\\s*$","im")]){const m=tx.match(r);if(m&&/\d/.test(m[1])){out.numero=m[1].replace(/\s+/g,"").toUpperCase();break}}
+  /* fechas: emisión y vencimiento */
+  const fechas=l=>{const F=[];let m;const ok=f=>f&&f>="2015-01-01"&&f<="2099-12-31";
+    const r1=/\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{4}[\/.-]\d{1,2}[\/.-]\d{1,2})\b/g;while((m=r1.exec(l||""))){const f=parseFecha(m[1]);if(ok(f))F.push(f)}
+    const r2=/\b(\d{1,2})\s*(?:de\s+)?([a-záéíóú]{3,10})\.?\s*(?:de\s+|del\s+)?(\d{4})\b/gi;while((m=r2.exec(l||""))){const mo=MESES_ES[norm(m[2])];if(mo&&+m[1]>=1&&+m[1]<=31){const f=`${m[3]}-${pad(mo)}-${pad(m[1])}`;if(ok(f))F.push(f)}}
+    return F};
+  L.forEach((l,i)=>{const n=norm(l);if(!/fecha|venc|emisi|expedi/.test(n))return;
+    /* «Fecha de emisión: … Fecha de vencimiento: …» puede venir en la misma línea */
+    const iv=n.indexOf("venc"),antes=iv>=0?l.slice(0,iv):l,despues=iv>=0?l.slice(iv):"";
+    if(iv>=0&&!out.vence)out.vence=fechas(despues)[0]||(fechas(antes).length?null:fechas(L[i+1])[0])||null;
+    if(!out.fecha&&(iv<0||/fecha|emisi|expedi/.test(norm(antes)))){const f=fechas(antes)[0]||(iv<0?fechas(L[i+1])[0]:null);if(f)out.fecha=f}});
+  if(!out.fecha){const t=L.flatMap(l=>/venc/i.test(l)?[]:fechas(l));if(t.length)out.fecha=t[0]}
+  /* cliente */
+  const kwC=/^(?:datos\s+del\s+)?(?:adquiri?ente|cliente|se[ñn]or(?:es)?|sr(?:es|a)?\.?|comprador|receptor|facturar\s+a|facturado\s+a|raz[oó]n\s+social|nombre(?:\s+o\s+raz[oó]n\s+social)?)\b\s*[:\-]?\s*(.*)$/i;
+  const limpio=s=>String(s||"").replace(/\b(?:nit|c\.?\s?c\.?)\b.*$/i,"").replace(/[*•:]+/g," ").replace(/\s+/g," ").trim();
+  const valido=s=>s&&s.length>=3&&/[a-záéíóúñ]{3}/i.test(s)&&!/\d{5,}/.test(s)&&!esNuestro(s)&&!/^(nit|c\.?c|direcci|tel[eé]f|correo|ciudad|fecha|factura|datos|informaci|adquir|cliente)/i.test(s);
+  let ci=-1;
+  for(let i=0;i<L.length&&!out.cliente;i++){const m=L[i].match(kwC);if(!m)continue;let v=limpio(m[1]);if(!valido(v))v=limpio(L[i+1]);if(valido(v)){out.cliente=v.slice(0,90);ci=i}}
+  /* NIT del cliente (no el de la empresa): se prefiere el que está junto al nombre del cliente */
+  const cands=[];L.forEach((l,i)=>{const re=/\b(?:nit|n\.\s?i\.\s?t\.?|c\.?\s?c\.?|c[eé]dula|identificaci[oó]n|documento)\b\s*(?:no\.?|n[uú]mero|#)?\s*[:.]?\s*(\d[\d.\s]{4,14}\d(?:\s*-\s*\d)?)/gi;let m;
+    while((m=re.exec(l))){const d=nitBase(m[1]);if(d.length<6||prop.has(d)||esNuestro(l)||esNuestro(L[i-1]||""))continue;
+      cands.push({raw:m[1].replace(/\s/g,""),p:ci>=0&&i>=ci&&i<=ci+4?3:/adquir|client|senor|comprador|receptor|facturad/.test(norm((L[i-1]||"")+" "+l))?2:1})}});
+  if(cands.length){cands.sort((a,b)=>b.p-a.p);out.nit=cands[0].raw}
+  /* total */
+  const reM=/(\$|cop)?\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d{4,}(?:[.,]\d{1,2})?)/gi;
+  const montos=l=>{const r=[];let m;reM.lastIndex=0;while((m=reM.exec(l||""))){const v=parseMonto(m[2]);if(v&&v>=1000&&v<1e11)r.push(Math.abs(v))}return r};
+  const kwT=/total|valor\s+a\s+pagar|neto\s+a\s+pagar/i,kwNoT=/sub\s*-?\s*total|total\s*(iva|impuesto|descuento|retenc|items?|bruto|unidades|l[ií]neas|cantidad|base|cargos|antes)|retenci|base\s+gravable|cufe/i;
+  const T=[];L.forEach((l,i)=>{if(!kwT.test(l)||kwNoT.test(l))return;let ms=montos(l);if(!ms.length)ms=montos(L[i+1]);
+    const pr=/a\s*pagar|neto/i.test(l)?3:/total\s*(de\s+la\s+)?factura|valor\s+total|total\s+general/i.test(l)?2:1;ms.forEach(v=>T.push({v,pr}))});
+  if(T.length){T.sort((a,b)=>b.pr-a.pr||b.v-a.v);out.total=T[0].v}
+  return out;
+}
+async function leerFactura(file,onEstado){
+  const tarea=tessCola.catch(()=>{}).then(async()=>{let texto="";
+    if(tipoArchivo(file)==="application/pdf"){onEstado("Leyendo el PDF…");texto=await textoPDF(file);if(texto.replace(/\s/g,"").length<30)texto=await ocrImagen(await pdfAImagen(file),onEstado)}
+    else texto=await ocrImagen(file,onEstado);
+    return {...analizarFactura(texto,FAC.propios),texto}});
+  tessCola=tarea;
+  try{return await tarea}catch(e){console.warn("factura",e);return {error:"No se pudo leer la factura. Escribe los datos a mano."}}
+}
+function asegurarFacturas(){
+  if(FAC.sub||!S.db)return;FAC.sub=true;
+  S.db.collection("conc_config").where("tipo","==","factura").onSnapshot(s=>{FAC.facs=s.docs.map(d=>({id:d.id,...d.data()}));FAC.ok.f=true;if(S.tab==="facturas")refrescar()},e=>{console.warn("facturas",e);FAC.sub=false});
+  const nom=TES.empresas?.find(x=>x.id===TES.empresa)?.nombre||"";
+  FAC.propios.palabras=norm(nom).split(/[^a-z0-9]+/).filter(w=>w.length>=5&&!/^(sociedad|activos|intangibles|limitada|anonima|comercial|servicios|colombia|simplificada|acciones|empresa)$/.test(w));
+  if(esAdmin())S.db.doc("rh_config/empresa").get().then(s=>{const n=s.data()?.nit;if(n)FAC.propios.nits=[n]}).catch(()=>{});
+}
+/* todos los ingresos (no solo los del mes): un cliente puede pagar una factura meses después */
+function cargarIngresosFac(){
+  if(FAC.cargando)return FAC.cargando;
+  FAC.cargando=S.db.collection("ingresos").get().then(s=>{FAC.ings=s.docs.map(d=>({id:d.id,...d.data()}));FAC.ok.i=true;if(S.tab==="facturas")refrescar()})
+    .catch(e=>{console.warn("ingresos facturas",e);toast("No se pudieron cargar los ingresos.")}).finally(()=>{FAC.cargando=null});
+  return FAC.cargando;
+}
+function terceroFacPorNit(nit){const d=nitBase(nit);if(d.length<6)return "";const r=FAC.ings.find(i=>nitBase(i.nit)===d&&i.tercero)||FAC.facs.find(f=>!f.anulada&&nitBase(f.nit)===d&&f.cliente);return r?(r.tercero||r.cliente):""}
+function calcularCartera(facs,ings){
+  const G=new Map(),porNit=new Map();
+  const alias=t=>{const c=cat().clientes.find(x=>norm(x.n)===norm(t)||(x.alias&&norm(x.alias)===norm(t)));return c?[c.n,c.alias].filter(Boolean):[]};
+  for(const f of facs){if(f.anulada)continue;const n=nitBase(f.nit),k=n||"n:"+pegado(f.cliente);let g=G.get(k);
+    if(!g){g={k,cliente:f.cliente,nit:f.nit||"",nombres:new Set(),fs:[],movs:[],previos:[],excl:[],favor:0};G.set(k,g)}
+    if(!g.nit&&f.nit)g.nit=f.nit;
+    [f.cliente,...alias(f.cliente)].forEach(x=>{const p=pegado(x);if(p.length>=3)g.nombres.add(p)});
+    g.fs.push({f,neto:Math.max(0,(Number(f.total)||0)-(Number(f.retencion)||0)),abonos:[],abonado:0});if(n)porNit.set(n,g)}
+  const grupoDe=i=>{const n=nitBase(i.nit);if(n&&porNit.has(n))return porNit.get(n);
+    const ps=[i.tercero,...alias(i.tercero)].map(pegado).filter(p=>p.length>=3);
+    for(const g of G.values())for(const a of g.nombres)for(const p of ps)if(a===p||(Math.min(a.length,p.length)>=6&&(a.startsWith(p)||p.startsWith(a))))return g;
+    return null};
+  const fx=new Map();
+  for(const g of G.values()){g.fs.sort((a,b)=>(a.f.fecha||"").localeCompare(b.f.fecha||"")||String(a.f.numero).localeCompare(String(b.f.numero),"es",{numeric:true}));g.desde=g.fs[0]?.f.fecha||"";g.fs.forEach(x=>fx.set(x.f.id,{x,g}))}
+  const aplicar=(x,i,v)=>{const a=Math.min(v,Math.max(0,x.neto-x.abonado));if(a>0.009){x.abonos.push({i,valor:a});x.abonado+=a;return v-a}return v};
+  const resto=[];
+  for(const i of ings.filter(i=>!i.anulado&&Number(i.valor)>0).sort((a,b)=>(a.fecha||"").localeCompare(b.fecha||""))){
+    if(i.factura==="ninguna"){const g=grupoDe(i);if(g)g.excl.push(i);continue}
+    const d=i.factura&&fx.get(i.factura);
+    if(d){d.g.movs.push(i);resto.push({i,r:aplicar(d.x,i,Number(i.valor)),g:d.g});continue}
+    if(ING_NO_FACTURA.test(norm(i.descripcion)))continue;
+    const g=grupoDe(i);if(!g)continue;
+    if((i.fecha||"")<g.desde){g.previos.push(i);continue}
+    g.movs.push(i);resto.push({i,r:Number(i.valor),g})}
+  for(const it of resto){for(const x of it.g.fs){if(it.r<=0.009)break;it.r=aplicar(x,it.i,it.r)}if(it.r>0.009)it.g.favor+=it.r}
+  return [...G.values()].map(g=>{g.fs.forEach(x=>x.saldo=Math.max(0,x.neto-x.abonado));
+    return Object.assign(g,{total:g.fs.reduce((s,x)=>s+(Number(x.f.total)||0),0),ret:g.fs.reduce((s,x)=>s+(Number(x.f.retencion)||0),0),abonado:g.fs.reduce((s,x)=>s+x.abonado,0),saldo:g.fs.reduce((s,x)=>s+x.saldo,0)})})
+    .sort((a,b)=>b.saldo-a.saldo||String(a.cliente).localeCompare(String(b.cliente),"es"));
+}
+function estadoFac(x){
+  if(x.saldo<=0.009)return h("span",{class:"chip ok"},"Pagada");
+  if(x.f.vence&&x.f.vence<hoy())return h("span",{class:"chip bad"},x.abonado?"Vencida · con abonos":"Vencida");
+  return x.abonado?h("span",{class:"chip warn"},"Abonada"):h("span",{class:"chip neu"},"Sin abonos");
+}
+function crearFilaFactura(file,onQuitar){
+  const R={file,guardado:false,leido:null},I={};
+  const estado=h("span",{class:"small muted"},"En cola para leer…"),aviso=h("span");
+  const lbl=(t,el,req)=>h("label",{class:"f"},h("span",null,t,req?h("span",{class:"req"}," *"):null),el);
+  I.numero=h("input",{placeholder:"Ej. FE-1234",autocomplete:"off"});I.fecha=h("input",{type:"date"});I.vence=h("input",{type:"date"});
+  I.cliente=h("input",{list:"dl-clientes-f",autocomplete:"off",placeholder:"A nombre de quién"});I.nit=h("input",{placeholder:"NIT / C.C.",autocomplete:"off"});
+  I.total=h("input",{inputmode:"decimal",placeholder:"0"});
+  const verDup=()=>{const n=pegado(I.numero.value);const d=n&&FAC.facs.find(f=>!f.anulada&&pegado(f.numero)===n);aviso.replaceChildren(d?h("span",{class:"chip warn"},`Ya está cargada (${d.cliente})`):"");return d};
+  I.numero.addEventListener("input",verDup);
+  I.nit.addEventListener("change",()=>{const t=terceroFacPorNit(I.nit.value);if(t&&!I.cliente.value)I.cliente.value=t});
+  Object.values(I).forEach(x=>x.addEventListener("input",()=>x.classList.remove("falta")));
+  const url=URL.createObjectURL(file);
+  const mini=h("a",{class:"mini",href:url,target:"_blank",rel:"noopener",title:"Ver factura"},tipoArchivo(file).startsWith("image/")?h("img",{src:url,alt:"Factura"}):h("span",{class:"small"},"PDF"));
+  R.el=h("div",{class:"lote-fila"},mini,
+    h("div",{class:"lote-campos"},lbl("Número de factura",I.numero,1),lbl("Fecha",I.fecha,1),lbl("Vence",I.vence),lbl("Cliente",I.cliente,1),lbl("NIT / C.C.",I.nit),lbl("Total de la factura",I.total,1)),
+    h("div",{class:"lote-pie"},h("div",{class:"row",style:"gap:8px"},estado,aviso),onQuitar?h("button",{type:"button",class:"sm",onclick:()=>onQuitar(R)},"Quitar"):null));
+  R.I=I;
+  R.leer=async()=>{
+    const r=await leerFactura(file,t=>{estado.textContent=t});R.leido=r;
+    if(r.error){estado.textContent=r.error;estado.className="small warn-t";return}
+    const got=[];const poner=(k,v,n)=>{if(v&&!I[k].value){I[k].value=String(v);I[k].classList.add("ia");got.push(n)}};
+    poner("numero",r.numero,"número");poner("fecha",r.fecha,"fecha");poner("vence",r.vence,"vencimiento");poner("nit",r.nit,"NIT");poner("total",r.total,"total");
+    poner("cliente",terceroFacPorNit(r.nit)||r.cliente,"cliente");
+    estado.className="small muted";estado.textContent=got.length?"Leído: "+got.join(", ")+". Revisa antes de guardar.":"No se pudo leer: escribe los datos.";
+    ["numero","fecha","cliente","total"].forEach(k=>{if(!I[k].value)I[k].classList.add("falta")});verDup()};
+  R.validar=()=>{
+    const faltan=[["numero","número"],["fecha","fecha"],["cliente","cliente"],["total","total"]].filter(([k])=>k==="total"?!parseMonto(I.total.value):!I[k].value.trim());
+    ["numero","fecha","cliente","total"].forEach(k=>I[k].classList.toggle("falta",faltan.some(x=>x[0]===k)));
+    if(faltan.length)return "Falta: "+faltan.map(x=>x[1]).join(", ");
+    if(verDup())return "Esa factura ya está cargada.";return null};
+  R.guardar=async()=>{
+    if(!S.assets)throw new Error("Tu usuario no puede subir archivos.");
+    const up=await S.assets.upload(file,{type:tipoArchivo(file)});
+    const at=nowISO(),fecha=I.fecha.value;
+    const d={tipo:"factura",numero:I.numero.value.trim().toUpperCase(),fecha,vence:I.vence.value||"",cliente:I.cliente.value.trim(),nit:I.nit.value.trim(),total:Math.abs(parseMonto(I.total.value)),retencion:0,
+      soporteId:up.id,soporteTipo:up.contentType,soporteNombre:file.name,anulada:false,mes:fecha.slice(0,7),createdBy:S.uid,createdAt:at,updatedBy:S.uid,updatedAt:at,historial:[{at,by:S.uid,accion:"Cargada"}]};
+    const id="fac_"+rid();await S.db.doc("conc_config/"+id).set(d);FAC.facs.push({id,...d});
+    registrarActividad("Cargó factura",`${d.numero} · ${d.cliente} · ${fmt(d.total)}`,{ref:id});
+    R.guardado=true;R.el.classList.add("ok");Object.values(I).forEach(x=>x.disabled=true);estado.className="small";estado.textContent="Guardada";aviso.replaceChildren()};
+  return R;
+}
+function verClienteFac(k){
+  const g=calcularCartera(FAC.facs,FAC.ings).find(x=>x.k===k);if(!g)return;
+  const edita=["admin","ingresos"].includes(miRol());let cerrar=null;
+  const apl=new Map();g.fs.forEach(x=>x.abonos.forEach(a=>{const l=apl.get(a.i.id)||[];l.push({num:x.f.numero,valor:a.valor});apl.set(a.i.id,l)}));
+  const selFac=i=>{if(!edita)return null;
+    const s=h("select",{"aria-label":"A qué factura va este pago",style:"max-width:220px"},h("option",{value:""},"Automático (la más antigua)"),
+      g.fs.map(x=>h("option",{value:x.f.id,selected:i.factura===x.f.id?true:null},"Factura "+x.f.numero)),h("option",{value:"ninguna",selected:i.factura==="ninguna"?true:null},"No es pago de factura"));
+    s.addEventListener("change",async()=>{s.disabled=true;const at=nowISO(),txt=s.options[s.selectedIndex].text;
+      try{await S.db.doc("ingresos/"+i.id).update({factura:s.value||null,updatedBy:S.uid,updatedAt:at,historial:[...(i.historial||[]),{at,by:S.uid,accion:"Abono a facturas: "+txt}]});
+        registrarActividad("Asignó pago a factura",`${i.tercero} · ${fmt(i.valor)} → ${txt}`,{ref:i.id});
+        await cargarIngresosFac();cerrar();verClienteFac(k)}
+      catch(e){toast("No se pudo guardar el cambio.");s.disabled=false}});
+    return s};
+  const filaPago=(i,nota)=>{const a=apl.get(i.id)||[],usado=a.reduce((s,x)=>s+x.valor,0);
+    return h("tr",null,h("td",null,fmtF(i.fecha)),h("td",{class:"v"},fmt(i.valor)),
+      h("td",null,nota?h("span",{class:"small muted"},nota):a.length?a.map(x=>h("div",{class:"small"},`Factura ${x.num}: ${fmt(x.valor)}`)):h("span",{class:"small muted"},"—"),
+        !nota&&Number(i.valor)-usado>0.009?h("div",{class:"small",style:"color:var(--ok,#1f7a45)"},`Saldo a favor: ${fmt(Number(i.valor)-usado)}`):null),
+      h("td",{class:"small muted"},i.descripcion||""),h("td",null,selFac(i)))};
+  const pagos=[...g.movs.map(i=>[i,null]),...g.previos.map(i=>[i,"Antes de la primera factura cargada: no se abona"]),...g.excl.map(i=>[i,"Marcado como no pago de factura"])].sort((a,b)=>(b[0].fecha||"").localeCompare(a[0].fecha||""));
+  cerrar=abrirModal(g.cliente,h("div",{class:"stack"},
+    h("div",{class:"row",style:"gap:18px"},kpiFac("Facturado",g.total),g.ret?kpiFac("Retenciones",g.ret):null,kpiFac("Abonado",g.abonado),kpiFac("Saldo por cobrar",g.saldo),g.favor>0.009?kpiFac("Saldo a favor del cliente",g.favor):null),
+    g.nit?h("div",{class:"small muted"},"NIT / C.C. "+g.nit):null,
+    h("h3",{style:"margin:6px 0 0"},"Facturas"),
+    h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Factura"),h("th",null,"Fecha"),h("th",null,"Vence"),h("th",{class:"v"},"Total"),h("th",{class:"v"},"Abonado"),h("th",{class:"v"},"Saldo"),h("th",null,"Estado"))),
+      h("tbody",null,g.fs.map(x=>h("tr",{class:"click",onclick:()=>{cerrar();verFacturaFac(x.f.id)}},h("td",null,h("strong",null,x.f.numero),x.abonos.length?h("div",{class:"small muted"},x.abonos.map(a=>`${fmtF(a.i.fecha)} ${fmt(a.valor)}`).join(" · ")):null),
+        h("td",null,fmtF(x.f.fecha)),h("td",null,fmtF(x.f.vence)||"—"),h("td",{class:"v"},fmt(x.f.total),x.f.retencion?h("div",{class:"small muted"},"ret. "+fmt(x.f.retencion)):null),h("td",{class:"v"},fmt(x.abonado)),h("td",{class:"v"},fmt(x.saldo)),h("td",null,estadoFac(x))))))),
+    h("h3",{style:"margin:6px 0 0"},"Pagos recibidos del cliente"),
+    pagos.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha"),h("th",{class:"v"},"Valor"),h("th",null,"Se abonó a"),h("th",null,"Clasificado como"),h("th",null,edita?"Cambiar":""))),
+      h("tbody",null,pagos.map(([i,n])=>filaPago(i,n))))):tablaVacia("Todavía no hay ingresos de este cliente. Cuando se clasifiquen en Ingresos, se abonan solos aquí."),
+    h("p",{class:"small muted",style:"margin:0"},"Los pagos se reconocen por el NIT o por el nombre del tercero del ingreso. Si un pago de este cliente no aparece, revisa en Ingresos que el tercero esté escrito igual que en la factura.")),{ancho:1000});
+}
+const kpiFac=(t,v)=>h("div",null,h("div",{class:"small muted"},t),h("strong",{style:"font-size:18px"},fmt(v)));
+function verFacturaFac(id){
+  const f=FAC.facs.find(x=>x.id===id);if(!f)return;
+  const g=calcularCartera(FAC.facs,FAC.ings).find(G=>G.fs.some(x=>x.f.id===id)),x=g?.fs.find(y=>y.f.id===id);
+  const edita=esAdmin()&&!f.anulada;let cerrar=null;const I={};const msg=h("div",{class:"status bad",hidden:true});
+  const cf=(k,l,o={})=>{I[k]=h("input",{type:o.type||"text",value:o.num?(f[k]?String(f[k]):""):String(f[k]??""),inputmode:o.num?"decimal":null,list:o.list||null,autocomplete:"off",disabled:edita?null:true,placeholder:o.ph||null});return h("label",{class:"f"},l,I[k])};
+  const guardar=async()=>{
+    const d={numero:I.numero.value.trim().toUpperCase(),fecha:I.fecha.value,vence:I.vence.value||"",cliente:I.cliente.value.trim(),nit:I.nit.value.trim(),total:Math.abs(parseMonto(I.total.value)||0),retencion:Math.abs(parseMonto(I.retencion.value)||0)};
+    const mal=t=>{msg.hidden=false;msg.textContent=t};
+    if(!d.numero||!d.fecha||!d.cliente||!d.total)return mal("Número, fecha, cliente y total son obligatorios.");
+    if(d.retencion>d.total)return mal("Las retenciones no pueden ser mayores que el total.");
+    if(FAC.facs.some(y=>y.id!==id&&!y.anulada&&pegado(y.numero)===pegado(d.numero)))return mal("Ya hay otra factura con ese número.");
+    const cambios=Object.keys(d).filter(k=>String(d[k]??"")!==String(f[k]??""));if(!cambios.length){cerrar();return}
+    const at=nowISO();
+    try{await S.db.doc("conc_config/"+id).update({...d,mes:d.fecha.slice(0,7),updatedBy:S.uid,updatedAt:at,historial:[...(f.historial||[]),{at,by:S.uid,accion:"Modificada: "+cambios.join(", ")}]});
+      registrarActividad("Modificó factura",`${d.numero} · ${cambios.join(", ")}`,{ref:id});toast("Factura guardada.");cerrar()}
+    catch(e){mal("No se pudo guardar. Revisa tu acceso e intenta de nuevo.")}};
+  const anular=async()=>{const at=nowISO();
+    try{await S.db.doc("conc_config/"+id).update({anulada:true,updatedBy:S.uid,updatedAt:at,historial:[...(f.historial||[]),{at,by:S.uid,accion:"Anulada"}]});
+      registrarActividad("Anuló factura",`${f.numero} · ${f.cliente}`,{ref:id});toast("Factura anulada. Sus abonos pasan a la siguiente factura del cliente.");cerrar()}
+    catch(e){toast("No se pudo anular.")}};
+  cerrar=abrirModal("Factura "+f.numero,h("div",{class:"stack"},
+    f.anulada?h("div",{class:"status warn"},"Esta factura está anulada: no cuenta en la cartera."):x?h("div",{class:"row",style:"gap:18px"},kpiFac("Total",f.total),f.retencion?kpiFac("Retenciones",f.retencion):null,kpiFac("Abonado",x.abonado),kpiFac("Saldo",x.saldo),estadoFac(x)):null,
+    h("div",{class:"cols3"},cf("numero","Número"),cf("fecha","Fecha",{type:"date"}),cf("vence","Vence",{type:"date"}),cf("cliente","Cliente",{list:"dl-clientes-f"}),cf("nit","NIT / C.C."),cf("total","Total de la factura",{num:1}),
+      cf("retencion","Retenciones o descuentos del cliente",{num:1,ph:"0"})),
+    h("p",{class:"small muted",style:"margin:0"},"Si el cliente pagó menos porque te hizo retención en la fuente, de IVA o de ICA, escribe aquí el valor retenido: la factura queda saldada con lo que pagó más la retención."),
+    vistaSoporte(f),
+    x?.abonos.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha del pago"),h("th",null,"Tercero del ingreso"),h("th",{class:"v"},"Valor del ingreso"),h("th",{class:"v"},"Abonado a esta factura"))),
+      h("tbody",null,x.abonos.map(a=>h("tr",null,h("td",null,fmtF(a.i.fecha)),h("td",null,a.i.tercero),h("td",{class:"v"},fmt(a.i.valor)),h("td",{class:"v"},fmt(a.valor))))))):f.anulada?null:tablaVacia("Esta factura todavía no tiene abonos."),
+    msg,edita?h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar cambios"),h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular factura")):null,
+    g?h("button",{type:"button",class:"link",style:"align-self:flex-start",onclick:()=>{cerrar();verClienteFac(g.k)}},"← Ver todo el cliente "+g.cliente):null),{ancho:900});
+}
+VIEWS.facturas={busca:"",
+  mount(el){
+    asegurarFacturas();cargarIngresosFac();
+    const puede=esAdmin();this.lote=[];
+    const fileIn=h("input",{type:"file",id:"f-files",multiple:true,accept:"application/pdf,image/png,image/jpeg,image/webp",onchange:()=>{this.agregar([...fileIn.files]);fileIn.value=""}});
+    this.loteBox=h("div",{class:"stack"});this.msg=h("div",{class:"status",hidden:true});
+    this.btnGuardar=h("button",{class:"pri",onclick:()=>this.guardarTodo()},"Guardar facturas");
+    this.acciones=h("div",{class:"row",hidden:true},h("span",{style:"flex:1"}),
+      h("button",{type:"button",onclick:()=>{this.lote.filter(R=>R.guardado).forEach(R=>R.el.remove());this.lote=this.lote.filter(R=>!R.guardado);this.pintarAcciones()}},"Limpiar guardadas"),this.btnGuardar);
+    this.resumen=h("div");this.lista=h("div");this.dls=h("div");
+    const busca=h("input",{type:"search",id:"f-busca",placeholder:"Buscar cliente, NIT o número de factura",style:"max-width:300px",value:this.busca,oninput:e=>{this.busca=e.target.value;this.refresh()}});
+    el.append(
+      puede?h("div",{class:"card stack"},h("h2",null,"Cargar facturas electrónicas"),
+        h("div",{class:"drop",ondragover:e=>e.preventDefault(),ondrop:e=>{e.preventDefault();this.agregar([...e.dataTransfer.files])}},
+          h("label",{class:"f",for:"f-files"},"PDF de las facturas de venta (puedes elegir varias a la vez)",fileIn),
+          h("span",{class:"small muted"},"La app lee el número, la fecha, el cliente, el NIT y el total. Revisa lo que leyó antes de guardar.")),
+        this.loteBox,this.msg,this.acciones):null,
+      h("div",{class:"card"},h("div",{class:"row between",style:"margin-bottom:10px"},h("h2",null,"Cartera por cliente"),h("div",{class:"row"},busca,h("button",{type:"button",class:"sm",onclick:()=>cargarIngresosFac()},"Actualizar"))),
+        h("p",{class:"small muted",style:"margin:0 0 10px"},"Cada ingreso de un cliente, desde la fecha de su primera factura, se abona a la factura más antigua que tenga saldo. Los préstamos, intereses, reintegros, traslados y reversiones no se abonan. Abre un cliente para ver el detalle o para mandar un pago a otra factura."),
+        this.resumen,this.lista),this.dls);
+  },
+  agregar(files){
+    const ok=files.filter(f=>/^(image\/(png|jpeg|webp)|application\/pdf)$/.test(tipoArchivo(f)));
+    if(ok.length<files.length)toast("Algunos archivos no son PDF ni imagen y se omitieron.");
+    for(const f of ok){const R=crearFilaFactura(f,x=>{x.el.remove();this.lote=this.lote.filter(y=>y!==x);this.pintarAcciones()});this.lote.push(R);this.loteBox.append(R.el);R.leer()}
+    this.pintarAcciones();
+  },
+  pintarAcciones(){const pend=this.lote.filter(R=>!R.guardado).length;this.acciones.hidden=!this.lote.length;this.btnGuardar.textContent=pend?`Guardar ${pend} ${pend===1?"factura":"facturas"}`:"Nada por guardar";this.btnGuardar.disabled=!pend},
+  async guardarTodo(){
+    const pend=this.lote.filter(R=>!R.guardado);let errores=0;
+    for(const R of pend)if(R.validar())errores++;
+    const nums=pend.map(R=>pegado(R.I.numero.value)).filter(Boolean),rep=nums.filter((n,i)=>nums.indexOf(n)!==i);
+    const mal=t=>{this.msg.hidden=false;this.msg.className="status bad";this.msg.textContent=t};
+    if(errores)return mal(`Hay ${errores} ${errores===1?"factura":"facturas"} con datos faltantes o repetidas (marcadas). Corrígelas y vuelve a guardar.`);
+    if(rep.length)return mal("Hay dos facturas con el mismo número en esta carga. Quita la repetida.");
+    this.btnGuardar.disabled=true;let ok=0,fallos=0;
+    for(const R of pend){this.btnGuardar.textContent=`Guardando ${ok+fallos+1} de ${pend.length}…`;try{await R.guardar();ok++}catch(e){fallos++;console.warn(e)}}
+    this.msg.hidden=false;this.msg.className=fallos?"status warn":"status ok";
+    this.msg.textContent=fallos?`Se guardaron ${ok}. ${fallos} no se pudieron guardar; inténtalo de nuevo.`:`Listo: se guardaron ${ok} ${ok===1?"factura":"facturas"}. Los pagos del cliente ya se están abonando abajo.`;
+    this.pintarAcciones();this.refresh();
+  },
+  refresh(){
+    this.dls.replaceChildren(datalist("dl-clientes-f",uniq([...cat().clientes.map(c=>c.n),...FAC.ings.map(i=>i.tercero),...FAC.facs.map(f=>f.cliente)]).sort((a,b)=>a.localeCompare(b,"es"))));
+    if(!FAC.ok.f||!FAC.ok.i){this.resumen.replaceChildren();this.lista.replaceChildren(tablaVacia("Cargando…"));return}
+    let gs=calcularCartera(FAC.facs,FAC.ings);
+    const q=norm(this.busca);if(q)gs=gs.filter(g=>norm(g.cliente+" "+g.nit+" "+g.fs.map(x=>x.f.numero).join(" ")).includes(q));
+    const tot=k=>gs.reduce((s,g)=>s+g[k],0),venc=gs.flatMap(g=>g.fs).filter(x=>x.saldo>0.009&&x.f.vence&&x.f.vence<hoy());
+    this.resumen.replaceChildren(gs.length?h("div",{class:"row",style:"gap:22px;margin-bottom:12px"},kpiFac("Facturado",tot("total")),kpiFac("Abonado",tot("abonado")),kpiFac("Saldo por cobrar",tot("saldo")),
+      venc.length?kpiFac(`Vencido (${venc.length} ${venc.length===1?"factura":"facturas"})`,venc.reduce((s,x)=>s+x.saldo,0)):null):"");
+    this.lista.replaceChildren(gs.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Cliente"),h("th",null,"Facturas"),h("th",{class:"v"},"Facturado"),h("th",{class:"v"},"Abonado"),h("th",{class:"v"},"Saldo"),h("th",null,""))),
+      h("tbody",null,gs.map(g=>{const pend=g.fs.filter(x=>x.saldo>0.009).length;
+        return h("tr",{class:"click",onclick:()=>verClienteFac(g.k)},h("td",null,h("strong",null,g.cliente),g.nit?h("div",{class:"small muted"},g.nit):null),
+          h("td",null,`${g.fs.length}`,h("div",{class:"small muted"},pend?`${pend} con saldo`:"todas pagadas")),h("td",{class:"v"},fmt(g.total)),h("td",{class:"v"},fmt(g.abonado)),h("td",{class:"v"},h("strong",null,fmt(g.saldo))),
+          h("td",null,g.favor>0.009?h("span",{class:"chip info"},"A favor "+fmt(g.favor)):pend?null:h("span",{class:"chip ok"},"Al día")))}))))
+      :tablaVacia(FAC.facs.length?"Ningún cliente coincide con la búsqueda.":"Todavía no hay facturas cargadas. Súbelas arriba en PDF."));
   }
 };
 
