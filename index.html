@@ -513,6 +513,7 @@ const TABS=[
   {id:"resumen",mod:"conc",label:"Resumen",roles:["admin","banco","consulta"]},
   {id:"pagos",mod:"conc",label:"Pagos",roles:["admin","pagos"]},
   {id:"ingresos",mod:"conc",label:"Ingresos",roles:["admin","ingresos"]},
+  {id:"liquidaciones",mod:"conc",label:"Liquidaciones",roles:["admin","ingresos","consulta"]},
   {id:"facturas",mod:"conc",label:"Facturas",roles:["admin","ingresos","consulta"]},
   {id:"banco",mod:"conc",label:"Banco",roles:["admin","banco"]},
   {id:"pendientes",mod:"conc",label:"Pendientes",roles:["admin","pagos"]},
@@ -1492,7 +1493,11 @@ function verFacturaFac(id){
     h("div",{class:"cols3"},cf("numero","Número"),cf("fecha","Fecha",{type:"date"}),cf("vence","Vence",{type:"date"}),cf("cliente","Cliente",{list:"dl-clientes-f"}),cf("nit","NIT / C.C."),cf("total","Total de la factura",{num:1}),
       cf("retencion","Retenciones o descuentos del cliente",{num:1,ph:"0"})),
     h("p",{class:"small muted",style:"margin:0"},"Si el cliente pagó menos porque te hizo retención en la fuente, de IVA o de ICA, escribe aquí el valor retenido: la factura queda saldada con lo que pagó más la retención."),
-    vistaSoporte(f),
+    (f.liquidaciones||[]).length?h("div",{class:"small"},"Liquidación: ",(f.liquidaciones||[]).map(lid=>{const l=LIQ.ls.find(x=>x.id===lid);return l?h("button",{class:"link",onclick:()=>{cerrar();verLiquidacion(l.id)}},`${fmtF(l.fecha)} · ${l.tramites} trámites · ${fmt(l.total)}`):null})):null,
+    f.soporteId||!edita?vistaSoporte(f):h("label",{class:"f",for:"ff-pdf"},"Adjuntar el PDF de la factura",h("input",{type:"file",id:"ff-pdf",accept:"application/pdf,image/png,image/jpeg,image/webp",onchange:async e=>{const file=e.target.files[0];if(!file)return;e.target.disabled=true;
+      try{if(!S.assets)throw new Error("sin permiso");const up=await S.assets.upload(file,{type:tipoArchivo(file)});const at=nowISO();
+        await S.db.doc("conc_config/"+id).update({soporteId:up.id,soporteTipo:up.contentType,soporteNombre:file.name,updatedBy:S.uid,updatedAt:at,historial:[...(f.historial||[]),{at,by:S.uid,accion:"PDF adjuntado"}]});toast("PDF adjuntado.");cerrar()}
+      catch(err){toast("No se pudo subir el PDF.");e.target.disabled=false}}})),
     x?.abonos.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha del pago"),h("th",null,"Tercero del ingreso"),h("th",{class:"v"},"Valor del ingreso"),h("th",{class:"v"},"Abonado a esta factura"))),
       h("tbody",null,x.abonos.map(a=>h("tr",null,h("td",null,fmtF(a.i.fecha)),h("td",null,a.i.tercero),h("td",{class:"v"},fmt(a.i.valor)),h("td",{class:"v"},fmt(a.valor))))))):f.anulada?null:tablaVacia("Esta factura todavía no tiene abonos."),
     msg,edita?h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar cambios"),h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular factura")):null,
@@ -1500,7 +1505,7 @@ function verFacturaFac(id){
 }
 VIEWS.facturas={busca:"",
   mount(el){
-    asegurarFacturas();cargarIngresosFac();
+    asegurarFacturas();cargarIngresosFac();asegurarLiq();
     const puede=esAdmin();this.lote=[];
     const fileIn=h("input",{type:"file",id:"f-files",multiple:true,accept:"application/pdf,image/png,image/jpeg,image/webp",onchange:()=>{this.agregar([...fileIn.files]);fileIn.value=""}});
     this.loteBox=h("div",{class:"stack"});this.msg=h("div",{class:"status",hidden:true});
@@ -1553,6 +1558,217 @@ VIEWS.facturas={busca:"",
           h("td",null,`${g.fs.length}`,h("div",{class:"small muted"},pend?`${pend} con saldo`:"todas pagadas")),h("td",{class:"v"},fmt(g.total)),h("td",{class:"v"},fmt(g.abonado)),h("td",{class:"v"},h("strong",null,fmt(g.saldo))),
           h("td",null,g.favor>0.009?h("span",{class:"chip info"},"A favor "+fmt(g.favor)):pend?null:h("span",{class:"chip ok"},"Al día")))}))))
       :tablaVacia(FAC.facs.length?"Ningún cliente coincide con la búsqueda.":"Todavía no hay facturas cargadas. Súbelas arriba en PDF."));
+  }
+};
+
+/* ---- Liquidaciones de clientes: lo que se le cobra a cada cliente (trámites, ingresos a terceros y honorarios).
+   Se cargan del Excel que manda el cliente o del informe completo; cada una lleva el número de la factura que se le hizo,
+   y esa factura entra a la cartera (pestaña Facturas). Se guardan en conc_config con tipo «liquidacion». ---- */
+const LIQ={ls:[],ok:false,sub:false};
+function asegurarLiq(){
+  if(LIQ.sub||!S.db)return;LIQ.sub=true;
+  S.db.collection("conc_config").where("tipo","==","liquidacion").onSnapshot(s=>{LIQ.ls=s.docs.map(d=>({id:d.id,...d.data()}));LIQ.ok=true;if(["liquidaciones","facturas"].includes(S.tab))refrescar()},e=>{console.warn("liquidaciones",e);LIQ.sub=false});
+}
+const fechaXls=v=>{if(v==null||v==="")return "";if(typeof v==="number"&&v>20000&&v<80000)return new Date(Math.round((v-25569)*86400000)).toISOString().slice(0,10);return parseFecha(String(v))||""};
+const numXls=v=>typeof v==="number"?v:(parseMonto(String(v??""))||0);
+const r2=v=>Math.round((Number(v)||0)*100)/100;
+const esTitulosLiq=r=>{const H=(r||[]).map(x=>norm(String(x??"")).trim());return H.includes("placa")&&H.some(x=>/valor|ho?n?o?rario|total|gestion/.test(x))};
+/* un bloque de trámites desde la fila de títulos hi. La columna del total se toma por su nombre; si no hay, la última columna de valores que es la suma de las demás
+   (en algunos archivos la última columna dice «Honorarios» pero es el total). */
+function bloqueLiq(A,hi){
+  const H=(A[hi]||[]).map(x=>norm(String(x??"")).replace(/\s+/g," ").trim());
+  const col=re=>H.findIndex(x=>re.test(x));
+  const ci={id:col(/^id/),placa:col(/^placa$/),fecha:[col(/fecha (de )?creaci/),col(/fecha (de )?ejecuci/),col(/^fecha/)].find(i=>i>=0)??-1,punto:col(/punto de venta|^punto/),zona:col(/^zona/),nombre:col(/nombre|propietario|^cliente$/),tramite:col(/tipo de tramite|^tramite/)};
+  const din=H.map((x,i)=>i).filter(i=>H[i]&&/valor|ho?n?o?rario|^h\.|^h |cupl|impuesto|soat|total|pagos adicionales|gestion|multa/.test(H[i])&&!/fecha|factura|cedula|cilindraje|tipo de/.test(H[i]));
+  const sub=din.filter(i=>/total ingresos a terceros|subtotal/.test(H[i]));
+  let tot=din.find(i=>/^total( liquidacion| general)?$/.test(H[i]));
+  const filas=[];let k=hi+1;
+  for(;k<A.length;k++){const r=A[k]||[];if(/^total/i.test(String(r[0]??"").trim()))break;
+    const placa=ci.placa>=0?String(r[ci.placa]??"").trim():"",id=ci.id>=0?String(r[ci.id]??"").trim():"";if(!placa&&!id)break;filas.push(r)}
+  if(tot==null&&filas.length){const c=[...din].reverse().find(i=>{const ot=din.filter(j=>j!==i&&!sub.includes(j));return ot.length&&filas.every(r=>Math.abs(numXls(r[i])-ot.reduce((s,j)=>s+numXls(r[j]),0))<1)});if(c!=null)tot=c}
+  const otros=din.filter(i=>i!==tot&&!sub.includes(i)),hon=otros.filter(i=>/ho?n?o?rario|^h\.|^h |gestion/.test(H[i]));
+  const txt=(r,i)=>i>=0?String(r[i]??"").trim():"";
+  const det=filas.map(r=>({id:txt(r,ci.id),placa:txt(r,ci.placa).toUpperCase(),fecha:ci.fecha>=0?fechaXls(r[ci.fecha]):"",punto:txt(r,ci.punto),zona:txt(r,ci.zona),nombre:txt(r,ci.nombre),tramite:txt(r,ci.tramite),
+    total:r2(tot!=null?numXls(r[tot]):otros.reduce((s,j)=>s+numXls(r[j]),0)),hon:r2(hon.reduce((s,j)=>s+numXls(r[j]),0))}));
+  /* total escrito al pie del archivo, para avisar si no cuadra con la suma de los trámites */
+  let pie=null;const rp=A[k]||[];if(rp.some(x=>numXls(x)>0))pie=tot!=null&&numXls(rp[tot])>0?numXls(rp[tot]):Math.max(...rp.map(numXls));
+  return {det,fin:k,pie};
+}
+function resumenLiq(det){const total=r2(det.reduce((s,d)=>s+d.total,0)),hon=r2(det.reduce((s,d)=>s+d.hon,0));
+  const fs=det.map(d=>d.fecha).filter(Boolean).sort();
+  return {tramites:det.length,total,honorarios:hon,terceros:r2(total-hon),puntos:uniq(det.map(d=>d.punto)).join(", "),zona:uniq(det.map(d=>d.zona.replace(/^zona\s+/i,""))).join(", "),desde:fs[0]||"",hasta:fs.at(-1)||""}}
+const clientesLiq=()=>uniq([...LIQ.ls.filter(l=>!l.anulada).map(l=>l.cliente),...cat().clientes.map(c=>c.n)]);
+/* «Liquidacion_MONTERREY_MOTOS_S_A_S_02-12-2026.xlsx» → cliente ya conocido que aparezca en el nombre, o el nombre limpio */
+function clienteDeArchivo(nombre,extra){
+  const base=String(nombre||"").replace(/\.[a-z]+$/i,"").replace(/\d{1,2}[-_.]\d{1,2}[-_.]\d{2,4}/g," ").replace(/liquidaci[oó]n|ingresos?_?a_?terceros|a_favor_de_terceros|honorarios|gesti[oó]n|tramites|planilla|transiapp/gi," ");
+  const p=pegado(base);
+  const propios=uniq([...(extra||[]),...LIQ.ls.filter(l=>!l.anulada).map(l=>l.cliente)]);
+  const hit=propios.concat(cat().clientes.flatMap(c=>[c.n,c.alias].filter(Boolean))).map(c=>[c,pegado(c)]).filter(([,q])=>q.length>=5&&p.includes(q)).sort((a,b)=>b[1].length-a[1].length)[0];
+  if(hit){const l=propios.find(x=>pegado(x)===hit[1]);return l||(cat().clientes.find(c=>pegado(c.alias||"")===hit[1])?.n||hit[0])}
+  return base.replace(/_/g," ").replace(/\b(s\s?a\s?s|sas|ltda)\b/gi,"").replace(/\s+/g," ").trim().toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
+}
+function fechaDeArchivo(nombre){const m=String(nombre||"").match(/(\d{1,2})[-_.](\d{1,2})[-_.](\d{4})/);return m?`${m[3]}-${pad(m[2])}-${pad(m[1])}`:""}
+/* lee uno o varios Excel y devuelve las liquidaciones encontradas (sin guardar) */
+async function leerLiquidaciones(files){
+  await cargarScript("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
+  const out=[];
+  for(const file of files){
+    const wb=XLSX.read(await file.arrayBuffer());const hojas=wb.SheetNames.map(n=>({n,A:XLSX.utils.sheet_to_json(wb.Sheets[n],{header:1,raw:true,defval:""})}));
+    const res=hojas.find(x=>norm(x.n)==="resumen");
+    if(res){/* informe completo: una hoja por cliente con bloques «LIQUIDACIÓN n – tipo – fecha – puntos» */
+      const R=new Map();for(const r of res.A){const n=+r[1];if(r[0]&&n>0)R.set(pegado(r[0])+"|"+n,{tipo:String(r[2]||""),fecha:fechaXls(r[3]),zona:String(r[4]||""),puntos:String(r[5]||""),total:numXls(r[9]),archivos:String(r[10]||"")})}
+      for(const hj of hojas){if(hj===res)continue;
+        for(let i=0;i<hj.A.length;i++){if(!esTitulosLiq(hj.A[i]))continue;
+          const titulo=String(hj.A.slice(Math.max(0,i-3),i).map(r=>r[0]).find(x=>/^liquidaci/i.test(String(x)))||"");
+          const arch=String(hj.A.slice(Math.max(0,i-2),i).map(r=>r[0]).find(x=>/^archivo/i.test(String(x)))||"").replace(/^archivo\(s\):\s*/i,"");
+          const n=+(titulo.match(/liquidaci[oó]n\s+(\d+)/i)||[])[1]||0,rr=R.get(pegado(hj.n)+"|"+n)||{};
+          const b=bloqueLiq(hj.A,i);if(!b.det.length)continue;
+          const fT=(titulo.match(/(\d{1,2}\/\d{1,2}\/\d{4})/)||[])[1];
+          out.push({cliente:hj.n,fecha:rr.fecha||(fT?parseFecha(fT):"")||"",tipoLiq:rr.tipo||"",zonaR:rr.zona||"",puntosR:rr.puntos||"",archivos:(rr.archivos||arch).split(/\s*\+\s*/).filter(Boolean),det:b.det,pie:rr.total||b.pie,origen:file.name+" · "+hj.n+(n?" · liquidación "+n:"")});
+          i=b.fin}}
+      continue}
+    /* liquidación suelta del cliente */
+    for(const hj of hojas)for(let i=0;i<hj.A.length;i++){if(!esTitulosLiq(hj.A[i]))continue;const b=bloqueLiq(hj.A,i);if(b.det.length)out.push({cliente:clienteDeArchivo(file.name),fecha:fechaDeArchivo(file.name),archivos:[file.name],det:b.det,pie:b.pie,origen:file.name});i=b.fin}
+  }
+  /* las liquidaciones sueltas toman el nombre del cliente tal como viene en el informe de esta misma carga */
+  const delInforme=uniq(out.filter(l=>l.origen.includes(" · ")).map(l=>l.cliente));
+  if(delInforme.length)for(const l of out)if(!l.origen.includes(" · "))l.cliente=clienteDeArchivo(l.archivos[0],delInforme);
+  /* mismo cliente y fecha en archivos distintos de esta carga (ingresos a terceros + honorarios): se unen por trámite. Archivos idénticos se cuentan una vez. */
+  const firma=l=>l.det.map(d=>d.id+d.placa+d.total).join("|"),vistos=new Set(),uno=[];
+  for(const l of out){const f=firma(l);if(vistos.has(f)){l.repetido=true;continue}vistos.add(f);
+    const o=uno.find(x=>!x.informe&&!l.origen.includes(" · ")&&!x.origen.includes(" · ")&&x.fecha&&x.fecha===l.fecha&&pegado(x.cliente)===pegado(l.cliente));
+    if(o){for(const d of l.det){const e=o.det.find(x=>(d.id&&x.id===d.id)||(!d.id&&x.placa===d.placa));if(e){e.total=r2(e.total+d.total);e.hon=r2(e.hon+d.hon)}else o.det.push({...d})}
+      o.archivos=uniq([...o.archivos,...l.archivos]);o.origen+=" + "+l.origen;o.pie=null;continue}
+    uno.push({...l,det:l.det.map(d=>({...d}))})}
+  return {liqs:uno,repetidos:out.filter(l=>l.repetido).length};
+}
+/* trámites que ya aparecen en otra liquidación del mismo cliente (posible cobro doble) */
+function cobradosAntes(cliente,det,excluirId){
+  const otras=LIQ.ls.filter(l=>!l.anulada&&l.id!==excluirId&&pegado(l.cliente)===pegado(cliente));const r=[];
+  for(const d of det){const o=otras.find(l=>(l.detalle||[]).some(x=>(d.id&&x.id===d.id)||(d.placa&&x.placa===d.placa&&norm(x.tramite)===norm(d.tramite))));if(o)r.push({d,l:o})}
+  return r;
+}
+function facturaDeLiq(l){return l.facturaId?FAC.facs.find(f=>f.id===l.facturaId&&!f.anulada):null}
+function estadoFacLiq(l,gs){const f=facturaDeLiq(l);if(!f)return null;const x=(gs||[]).flatMap(g=>g.fs).find(y=>y.f.id===f.id);return x?estadoFac(x):null}
+/* poner (o cambiar) el número de factura de una liquidación: crea la factura en la cartera o enlaza una ya cargada */
+function facturaParaLiq(l){
+  const I={},msg=h("div",{class:"status bad",hidden:true}),info=h("div",{class:"small muted"});let cerrar=null,file=null;
+  const previa=FAC.facs.filter(f=>!f.anulada&&pegado(f.cliente)===pegado(l.cliente)&&f.nit).at(-1);
+  I.numero=h("input",{id:"fl-num",autocomplete:"off",placeholder:"Ej. FE-1234",value:l.facturaNumero||""});I.fecha=h("input",{id:"fl-fecha",type:"date",value:hoy()});I.vence=h("input",{id:"fl-vence",type:"date"});
+  I.total=h("input",{id:"fl-total",inputmode:"decimal",value:String(l.total)});I.nit=h("input",{id:"fl-nit",autocomplete:"off",value:previa?.nit||""});
+  const fi=h("input",{type:"file",id:"fl-pdf",accept:"application/pdf,image/png,image/jpeg,image/webp",onchange:()=>{file=fi.files[0]||null}});
+  const existe=()=>{const n=pegado(I.numero.value);return n?FAC.facs.find(f=>!f.anulada&&pegado(f.numero)===n):null};
+  const ver=()=>{const e=existe();info.textContent=e?`Esa factura ya está en la cartera (${e.cliente}, ${fmt(e.total)}): se enlaza a esta liquidación.`:""};I.numero.addEventListener("input",ver);
+  const btn=h("button",{class:"pri",type:"submit"},"Guardar");
+  const form=h("form",{class:"stack",onsubmit:async ev=>{ev.preventDefault();
+    const mal=t=>{msg.hidden=false;msg.textContent=t};const numero=I.numero.value.trim().toUpperCase(),total=Math.abs(parseMonto(I.total.value)||0),e=existe();
+    if(!numero)return mal("Escribe el número de la factura.");if(!e&&!I.fecha.value)return mal("Indica la fecha de la factura.");if(!e&&!total)return mal("Escribe el valor de la factura.");
+    btn.disabled=true;btn.textContent="Guardando…";const at=nowISO();
+    try{let fid,anterior=l.facturaId&&l.facturaId!==e?.id?l.facturaId:null;
+      if(e){fid=e.id;await S.db.doc("conc_config/"+fid).update({liquidaciones:uniq([...(e.liquidaciones||[]),l.id]),updatedBy:S.uid,updatedAt:at,historial:[...(e.historial||[]),{at,by:S.uid,accion:"Enlazada a la liquidación del "+fmtF(l.fecha)}]})}
+      else{let up=null;if(file){if(!S.assets)throw new Error("Tu usuario no puede subir archivos.");up=await S.assets.upload(file,{type:tipoArchivo(file)})}
+        fid="fac_"+rid();const d={tipo:"factura",numero,fecha:I.fecha.value,vence:I.vence.value||"",cliente:l.cliente,nit:I.nit.value.trim(),total,retencion:0,liquidaciones:[l.id],
+          soporteId:up?.id||null,soporteTipo:up?.contentType||null,soporteNombre:file?.name||null,anulada:false,mes:I.fecha.value.slice(0,7),createdBy:S.uid,createdAt:at,updatedBy:S.uid,updatedAt:at,historial:[{at,by:S.uid,accion:"Creada desde la liquidación del "+fmtF(l.fecha)}]};
+        await S.db.doc("conc_config/"+fid).set(d);FAC.facs.push({id:fid,...d})}
+      if(anterior){const fa=FAC.facs.find(f=>f.id===anterior);if(fa)await S.db.doc("conc_config/"+anterior).update({liquidaciones:(fa.liquidaciones||[]).filter(x=>x!==l.id),updatedBy:S.uid,updatedAt:at})}
+      await S.db.doc("conc_config/"+l.id).update({facturaId:fid,facturaNumero:numero,updatedBy:S.uid,updatedAt:at,historial:[...(l.historial||[]),{at,by:S.uid,accion:"Factura "+numero}]});
+      registrarActividad("Facturó liquidación",`${l.cliente} · ${fmtF(l.fecha)} · factura ${numero}`,{ref:l.id});toast("Factura "+numero+" guardada. Ya está en la cartera del cliente.");cerrar()}
+    catch(err){mal("No se pudo guardar: "+(err?.message||"revisa tu acceso e intenta de nuevo")+".");btn.disabled=false;btn.textContent="Guardar"}}},
+    h("div",{class:"status info"},`${l.cliente} · liquidación del ${fmtF(l.fecha)} · ${l.tramites} trámites · ${fmt(l.total)}`),
+    h("div",{class:"cols3"},h("label",{class:"f"},h("span",null,"Número de factura ",h("span",{class:"req"},"*")),I.numero),h("label",{class:"f"},"Fecha de la factura",I.fecha),h("label",{class:"f"},"Vence (opcional)",I.vence),
+      h("label",{class:"f"},"Valor de la factura",I.total),h("label",{class:"f"},"NIT del cliente (opcional)",I.nit),h("label",{class:"f",for:"fl-pdf"},"PDF de la factura (opcional)",fi)),
+    info,h("p",{class:"small muted",style:"margin:0"},"El valor viene del total de la liquidación; cámbialo si la factura quedó por otro valor. El PDF lo puedes adjuntar después desde la pestaña Facturas."),msg,h("div",{class:"row"},btn));
+  cerrar=abrirModal(l.facturaNumero?"Cambiar factura":"Poner número de factura",form,{ancho:760});setTimeout(()=>{I.numero.focus();ver()},50);
+}
+function verLiquidacion(id){
+  const l=LIQ.ls.find(x=>x.id===id);if(!l)return;const edita=esAdmin()&&!l.anulada;let cerrar=null;
+  const dobles=cobradosAntes(l.cliente,l.detalle||[],l.id),f=facturaDeLiq(l);
+  const anular=async()=>{const at=nowISO();try{await S.db.doc("conc_config/"+id).update({anulada:true,updatedBy:S.uid,updatedAt:at,historial:[...(l.historial||[]),{at,by:S.uid,accion:"Anulada"}]});registrarActividad("Anuló liquidación",`${l.cliente} · ${fmtF(l.fecha)}`,{ref:id});toast("Liquidación anulada.");cerrar()}catch(e){toast("No se pudo anular.")}};
+  cerrar=abrirModal(`${l.cliente} · liquidación del ${fmtF(l.fecha)}`,h("div",{class:"stack"},
+    l.anulada?h("div",{class:"status warn"},"Esta liquidación está anulada."):null,
+    h("div",{class:"row",style:"gap:18px"},kpiFac("Ingresos a terceros",l.terceros),kpiFac("Honorarios",l.honorarios),kpiFac("Total",l.total),h("div",null,h("div",{class:"small muted"},"Trámites"),h("strong",{style:"font-size:18px"},String(l.tramites)))),
+    h("div",{class:"small muted"},[l.zona,l.puntos].filter(Boolean).join(" · "),l.archivos?.length?h("div",null,"Archivo: "+l.archivos.join(" + ")):null),
+    l.totalArchivo&&Math.abs(l.totalArchivo-l.total)>=1?h("div",{class:"status warn"},`El total escrito en el archivo era ${fmt(l.totalArchivo)}; la suma de los trámites da ${fmt(l.total)}. Revisa con el cliente.`):null,
+    dobles.length?h("div",{class:"status warn"},`${dobles.length} ${dobles.length===1?"trámite ya aparece":"trámites ya aparecen"} en otra liquidación de ${l.cliente}: `,dobles.map(x=>`${x.d.placa} (${fmtF(x.l.fecha)})`).join(", "),". Puede ser un cobro doble."):null,
+    h("div",{class:"row"},f?h("span",null,"Factura ",h("button",{class:"link",onclick:()=>{cerrar();verFacturaFac(f.id)}},h("strong",null,f.numero))," · ",fmt(f.total)):h("span",{class:"muted"},"Sin factura todavía"),
+      edita?h("button",{class:"sm"+(f?"":" pri"),onclick:()=>{cerrar();facturaParaLiq(l)}},f?"Cambiar factura":"Poner número de factura"):null),
+    h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"ID"),h("th",null,"Fecha"),h("th",null,"Placa"),h("th",null,"Propietario"),h("th",null,"Trámite"),h("th",null,"Punto"),h("th",{class:"v"},"Honorarios"),h("th",{class:"v"},"Total"))),
+      h("tbody",null,(l.detalle||[]).map(d=>h("tr",{class:dobles.some(x=>x.d===d)?"sel":null},h("td",null,d.id),h("td",null,fmtF(d.fecha)),h("td",null,d.placa),h("td",{class:"small"},d.nombre),h("td",{class:"small"},d.tramite),h("td",{class:"small"},d.punto),h("td",{class:"v"},fmt(d.hon)),h("td",{class:"v"},fmt(d.total))))))),
+    edita?h("div",{class:"row"},h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular liquidación")):null),{ancho:1100});
+}
+VIEWS.liquidaciones={
+  mount(el){
+    asegurarLiq();asegurarFacturas();cargarIngresosFac();this.prev=[];
+    const fi=h("input",{type:"file",id:"l-files",multiple:true,accept:".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel",onchange:()=>{this.cargar([...fi.files]);fi.value=""}});
+    this.prevBox=h("div",{class:"stack"});this.dls=h("div");this.box=h("div",{class:"stack"});this.titulo=h("h2");
+    el.append(esAdmin()?h("div",{class:"card stack"},h("h2",null,"Cargar liquidaciones"),
+        h("div",{class:"drop",ondragover:e=>e.preventDefault(),ondrop:e=>{e.preventDefault();this.cargar([...e.dataTransfer.files])}},
+          h("label",{class:"f",for:"l-files"},"Excel de la liquidación que mandó el cliente (o el informe completo con la hoja Resumen)",fi),
+          h("span",{class:"small muted"},"Si el cliente manda dos archivos de la misma liquidación (ingresos a terceros y honorarios), súbelos juntos: se unen solos. Antes de guardar ves el cliente, la fecha y los totales.")),
+        this.prevBox):null,
+      h("div",{class:"card stack"},h("div",{class:"row between"},this.titulo,h("button",{type:"button",class:"sm",onclick:()=>this.descargar()},"Descargar informe del mes")),this.box),this.dls);
+  },
+  async cargar(files){
+    if(!files.length)return;this.prevBox.replaceChildren(h("div",{class:"small muted"},"Leyendo…"));
+    try{const r=await leerLiquidaciones(files);this.prev=r.liqs.map(l=>({...l,incluir:true}));this.repetidos=r.repetidos;this.pintarPrev()}
+    catch(e){console.warn(e);this.prevBox.replaceChildren(h("div",{class:"status bad"},"No se pudo leer el archivo. Revisa que sea el Excel de la liquidación."))}
+  },
+  pintarPrev(){
+    const P=this.prev;if(!P.length){this.prevBox.replaceChildren(h("div",{class:"status warn"},"No encontré trámites en ese archivo. Debe tener una fila de títulos con «Placa» y los valores."));return}
+    const filas=P.map(l=>{const s=resumenLiq(l.det),ya=LIQ.ls.find(x=>!x.anulada&&pegado(x.cliente)===pegado(l.cliente)&&x.tramites===s.tramites&&cents(x.total)===cents(s.total)&&(x.detalle||[]).every((d,i)=>d.placa===l.det[i]?.placa||l.det.some(y=>y.placa===d.placa)));
+      if(ya&&l.incluir===true&&!l.tocado)l.incluir=false;l.ya=ya;
+      const dob=cobradosAntes(l.cliente,l.det),inc=h("input",{type:"checkbox",checked:l.incluir?true:null,"aria-label":"Incluir",onchange:e=>{l.incluir=e.target.checked;l.tocado=true;this.pintarBoton()}});
+      const cli=h("input",{value:l.cliente,list:"dl-clientes-l",style:"min-width:150px",onchange:e=>{l.cliente=e.target.value.trim();this.pintarPrev()}}),fe=h("input",{type:"date",value:l.fecha||"",onchange:e=>{l.fecha=e.target.value;this.pintarBoton()}});
+      const avisos=[ya?h("span",{class:"chip warn"},`Ya está cargada (${fmtF(ya.fecha)})`):null,!l.fecha?h("span",{class:"chip bad"},"Falta la fecha"):null,
+        l.pie&&Math.abs(l.pie-s.total)>=1?h("span",{class:"chip warn"},`El archivo dice ${fmt(l.pie)}`):null,dob.length&&!ya?h("span",{class:"chip warn"},`${dob.length} ya ${dob.length===1?"cobrado":"cobrados"} antes`):null];
+      return h("tr",null,h("td",null,inc),h("td",null,cli,h("div",{class:"small muted"},l.origen)),h("td",null,fe),h("td",null,String(s.tramites)),h("td",{class:"v"},fmt(s.terceros)),h("td",{class:"v"},fmt(s.honorarios)),h("td",{class:"v"},h("strong",null,fmt(s.total))),h("td",null,avisos))});
+    this.btnG=h("button",{class:"pri",onclick:()=>this.guardar()});this.msgG=h("span",{class:"small muted"});
+    this.prevBox.replaceChildren(this.repetidos?h("div",{class:"small muted"},`${this.repetidos} ${this.repetidos===1?"archivo repetido se omitió":"archivos repetidos se omitieron"}.`):"",
+      h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,""),h("th",null,"Cliente"),h("th",null,"Fecha"),h("th",null,"Trámites"),h("th",{class:"v"},"Ingresos a terceros"),h("th",{class:"v"},"Honorarios"),h("th",{class:"v"},"Total"),h("th",null,""))),h("tbody",null,filas))),
+      h("div",{class:"row"},h("button",{type:"button",onclick:()=>{this.prev=[];this.prevBox.replaceChildren()}},"Cancelar"),h("span",{style:"flex:1"}),this.msgG,this.btnG));
+    this.pintarBoton();
+  },
+  pintarBoton(){const n=this.prev.filter(l=>l.incluir).length;this.btnG.textContent=n?`Guardar ${n} ${n===1?"liquidación":"liquidaciones"}`:"Nada por guardar";this.btnG.disabled=!n},
+  async guardar(){
+    const L=this.prev.filter(l=>l.incluir);if(L.some(l=>!l.fecha||!l.cliente)){this.msgG.textContent="Completa el cliente y la fecha de las marcadas.";return}
+    this.btnG.disabled=true;let ok=0,fallos=0;
+    for(const l of L){this.btnG.textContent=`Guardando ${ok+fallos+1} de ${L.length}…`;const s=resumenLiq(l.det),at=nowISO();
+      try{await S.db.doc("conc_config/liq_"+rid()).set({tipo:"liquidacion",cliente:l.cliente,fecha:l.fecha,mes:l.fecha.slice(0,7),tipoLiq:l.tipoLiq||"",zona:l.zonaR||s.zona,puntos:l.puntosR||s.puntos,desde:s.desde,hasta:s.hasta,
+          tramites:s.tramites,terceros:s.terceros,honorarios:s.honorarios,total:s.total,totalArchivo:l.pie||null,archivos:l.archivos||[],detalle:l.det,facturaId:"",facturaNumero:"",anulada:false,
+          createdBy:S.uid,createdAt:at,updatedBy:S.uid,updatedAt:at,historial:[{at,by:S.uid,accion:"Cargada"}]});ok++}
+      catch(e){fallos++;console.warn(e)}}
+    registrarActividad("Cargó liquidaciones",`${ok} liquidaciones`);
+    toast(fallos?`Se guardaron ${ok}; ${fallos} no se pudieron guardar.`:`Listo: ${ok} ${ok===1?"liquidación guardada":"liquidaciones guardadas"}.`);
+    const m=L.map(l=>l.fecha.slice(0,7)).sort().at(-1);this.prev=[];this.prevBox.replaceChildren();if(m&&m!==S.mes&&!fallos){const mi=$("#mesSel");if(mi){mi.value=m;mi.dispatchEvent(new Event("change"));return}}refrescar();
+  },
+  delMes(){return LIQ.ls.filter(l=>!l.anulada&&l.mes===S.mes)},
+  refresh(){
+    this.dls.replaceChildren(datalist("dl-clientes-l",clientesLiq()));
+    this.titulo.textContent="Liquidaciones de "+mesNombre(S.mes);
+    if(!LIQ.ok){this.box.replaceChildren(tablaVacia("Cargando…"));return}
+    const ls=this.delMes(),gs=FAC.ok.f&&FAC.ok.i?calcularCartera(FAC.facs,FAC.ings):[];
+    if(!ls.length){this.box.replaceChildren(tablaVacia("No hay liquidaciones de este mes. Cambia el mes arriba o carga el Excel."));return}
+    const porC=new Map();for(const l of ls){const k=pegado(l.cliente);if(!porC.has(k))porC.set(k,[]);porC.get(k).push(l)}
+    const sum=(a,k)=>a.reduce((s,x)=>s+(Number(x[k])||0),0),sinF=ls.filter(l=>!l.facturaId);
+    const edita=esAdmin();
+    this.box.replaceChildren(
+      h("div",{class:"row",style:"gap:22px"},kpiFac("Total liquidado",sum(ls,"total")),kpiFac("Ingresos a terceros",sum(ls,"terceros")),kpiFac("Honorarios",sum(ls,"honorarios")),kpiFac(`Sin factura (${sinF.length})`,sum(sinF,"total"))),
+      ...[...porC.values()].sort((a,b)=>sum(b,"total")-sum(a,"total")).map(L=>{L.sort((a,b)=>a.fecha.localeCompare(b.fecha));const sf=L.filter(l=>!l.facturaId);
+        return h("div",{class:"stack",style:"gap:6px"},h("div",{class:"row between"},h("h3",{style:"margin:6px 0 0"},L[0].cliente),
+            h("span",{class:"small muted"},`${L.length} ${L.length===1?"liquidación":"liquidaciones"} · ${sum(L,"tramites")} trámites · ${fmt(sum(L,"total"))}`+(sf.length?` · ${sf.length} sin factura`:" · todas facturadas"))),
+          h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha"),h("th",null,"Zona / puntos"),h("th",null,"Trámites"),h("th",{class:"v"},"Ingresos a terceros"),h("th",{class:"v"},"Honorarios"),h("th",{class:"v"},"Total"),h("th",null,"Factura"))),
+            h("tbody",null,L.map(l=>{const dob=cobradosAntes(l.cliente,l.detalle||[],l.id).length,f=facturaDeLiq(l);
+              return h("tr",{class:"click",onclick:e=>{if(e.target.closest("button"))return;verLiquidacion(l.id)}},h("td",null,fmtF(l.fecha)),h("td",{class:"small"},[l.zona,l.puntos].filter(Boolean).join(" · "),dob?h("div",null,h("span",{class:"chip warn"},`${dob} ya ${dob===1?"cobrado":"cobrados"} antes`)):null),
+                h("td",null,String(l.tramites)),h("td",{class:"v"},fmt(l.terceros)),h("td",{class:"v"},fmt(l.honorarios)),h("td",{class:"v"},h("strong",null,fmt(l.total))),
+                h("td",null,f?h("div",{class:"row",style:"gap:6px"},h("strong",null,f.numero),estadoFacLiq(l,gs)):edita?h("button",{class:"sm pri",onclick:()=>facturaParaLiq(l)},"Poner factura"):h("span",{class:"chip neu"},"Sin factura")))}))))) }));
+  },
+  async descargar(){
+    const ls=this.delMes().sort((a,b)=>a.cliente.localeCompare(b.cliente,"es")||a.fecha.localeCompare(b.fecha));if(!ls.length){toast("No hay liquidaciones este mes.");return}
+    const gs=FAC.ok.f&&FAC.ok.i?calcularCartera(FAC.facs,FAC.ings):[],xs=gs.flatMap(g=>g.fs);
+    const filas=[["Cliente","Fecha","Zona","Puntos de venta","Trámites","Ingresos a terceros","Honorarios","Total liquidación","Factura","Valor factura","Abonado","Saldo"]];
+    for(const l of ls){const f=facturaDeLiq(l),x=f&&xs.find(y=>y.f.id===f.id);filas.push([l.cliente,l.fecha,l.zona||"",l.puntos||"",l.tramites,l.terceros,l.honorarios,l.total,f?.numero||"",f?.total??"",x?r2(x.abonado):"",x?r2(x.saldo):""])}
+    const tot=k=>ls.reduce((s,l)=>s+(Number(l[k])||0),0);filas.push(["TOTAL","","","",tot("tramites"),r2(tot("terceros")),r2(tot("honorarios")),r2(tot("total"))]);
+    await excelAOA(`Liquidaciones ${mesNombre(S.mes)}.xlsx`,"Liquidaciones",filas);
   }
 };
 
