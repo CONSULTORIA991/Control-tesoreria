@@ -1266,7 +1266,7 @@ VIEWS.ingresos={
     const ap=aprendizajeIngresos(),sug=new Map(cola.map(m=>[m.id,sugerirIngreso(m,ap)]));
     /* grupos sugeridos: mismo tercero y mismo concepto según lo aprendido */
     const grupos=new Map();for(const m of cola){const s=sug.get(m.id);if(!s)continue;const k=s.tercero+"|"+s.descripcion;const g=grupos.get(k)||{...s,movs:[]};g.movs.push(m);grupos.set(k,g)}
-    const elegir=g=>{this.sel=new Set(g.movs.map(m=>m.id));G.tercero.value=g.tercero;G.desc.value=g.descripcion;G.msg.textContent="";this.refresh();G.bar.scrollIntoView({block:"nearest",behavior:"smooth"})};
+    const elegir=g=>{this.sel=new Set(g.movs.map(m=>m.id));G.tercero.value=g.tercero;G.desc.value=g.descripcion;G.msg.textContent="";this.refresh()};
     const marcar=(m,on)=>{on?this.sel.add(m.id):this.sel.delete(m.id);
       if(on&&this.sel.size===1&&!G.tercero.value){const s=sug.get(m.id);if(s){G.tercero.value=s.tercero;G.desc.value=s.descripcion}else G.tercero.value=clientePorDescripcion(m.desc)}
       this.pintarBarra(cola)};
@@ -1963,24 +1963,93 @@ function parseCSV(text){
 }
 
 /* ---- Pendientes ---- */
+/* Aprende de los pagos ya cruzados con el banco: para cada descripción del banco (sin números), qué concepto y tercero se usaron.
+   Sugiere si el concepto es el mismo en el 80 % de las veces o más. Las transferencias genéricas (Nequi, sucursal virtual) no se sugieren. */
+const GASTO_BANCO_RE=/comision|comis |cuota de manejo|cuota manejo|4x1000|4 x 1000|gmf|gravamen|impto gobierno|iva comis|cobro iva|ajuste interes|servicio pago a proveedores/;
+function aprendizajePagos(){
+  const g=new Map();
+  for(const m of S.movs){if(!(m.valor<0))continue;const x=S.conc.byMov.get(m.id);if(!x||x.tipo!=="pago")continue;const r=x.rec;
+    if(!r||r.anulado||!r.concepto)continue;const k=claveDescBanco(m.desc);if(!k||DESC_GENERICA.test(k))continue;
+    const o=g.get(k)||{n:0,c:new Map()};o.n++;const c=o.c.get(r.concepto)||{n:0,t:new Map(),sin:0,nit:""};c.n++;if(r.sinSoporte)c.sin++;
+    const t=(r.tercero||"").trim();if(t&&norm(t)!=="sin identificar")c.t.set(t,(c.t.get(t)||0)+1);if(r.nit&&!c.nit)c.nit=r.nit;o.c.set(r.concepto,c);g.set(k,o)}
+  return g;
+}
+function sugerirPago(m,g){
+  const k=claveDescBanco(m.desc);if(!k||DESC_GENERICA.test(k))return null;const o=g.get(k);
+  if(o){const [concepto,c]=[...o.c].sort((a,b)=>b[1].n-a[1].n)[0];
+    if(c.n/o.n>=0.8){const t=[...c.t].sort((a,b)=>b[1]-a[1])[0]?.[0]||"";const banco=norm(concepto)==="gastos bancarios"||c.sin===c.n;
+      return {tercero:t||(banco?"Banco":""),concepto,nit:c.nit,banco,base:`${c.n} de ${o.n} veces con esta descripción`}}}
+  if(GASTO_BANCO_RE.test(k))return {tercero:"Banco",concepto:enLista("Gastos bancarios",conceptosPago())||"Gastos bancarios",nit:"",banco:true,base:"descripción de gasto bancario"};
+  return null;
+}
 VIEWS.pendientes={
-  mount(el){this.box=h("div",{class:"stack"});el.append(h("div",{class:"row between"},h("h2",null,"Soportes de pago que faltan"),h("span",{class:"small muted"},"Salidas del banco que todavía no tienen un pago registrado.")),this.box)},
+  mount(el){this.box=h("div",{class:"stack"});this.sel=new Set();
+    /* marcado en bloque: solo la administradora */
+    const G={};this.G=G;
+    G.tercero=h("input",{id:"pp-tercero",list:"dl-terceros-pp",autocomplete:"off",placeholder:"Tercero",style:"min-width:200px"});
+    G.concepto=h("input",{id:"pp-concepto",list:"dl-conceptos-pp",autocomplete:"off",placeholder:"Concepto",style:"min-width:200px"});
+    G.info=h("strong");G.msg=h("span",{class:"small muted"});G.btn=h("button",{class:"pri",onclick:()=>this.guardarGrupo()},"Guardar");
+    G.bar=h("div",{class:"card stack",hidden:true,style:"position:sticky;top:8px;z-index:5;border-color:var(--accent)"},
+      h("div",{class:"row between"},G.info,h("button",{class:"sm",onclick:()=>{this.sel.clear();this.refresh()}},"Quitar selección")),
+      h("div",{class:"row"},h("label",{class:"f",style:"flex:1;min-width:200px"},"Tercero",G.tercero),h("label",{class:"f",style:"flex:1;min-width:200px"},"Concepto",G.concepto),h("div",{class:"stack",style:"gap:4px;align-self:end"},G.btn,G.msg)),
+      h("span",{class:"small muted"},"Se guardan como pagos sin comprobante con este tercero y concepto. Si el concepto es Gastos bancarios quedan como gasto bancario (no requieren soporte)."));
+    this.dls=h("div");G.bar.style.cssText="position:sticky;bottom:8px;z-index:5;border-color:var(--accent);box-shadow:0 4px 18px rgba(0,0,0,.18)";
+    el.append(h("style",null,"tr.sel td{background:rgba(37,99,235,.09)}"),h("div",{class:"row between"},h("h2",null,"Soportes de pago que faltan"),h("span",{class:"small muted"},"Salidas del banco que todavía no tienen un pago registrado.")),this.box,G.bar,this.dls)},
+  pintarBarra(l){const G=this.G,s=l.filter(m=>this.sel.has(m.id));G.bar.hidden=!s.length;
+    G.info.textContent=`${s.length} ${s.length===1?"salida marcada":"salidas marcadas"} · ${fmt(s.reduce((a,m)=>a+Math.abs(m.valor),0))}`;G.btn.textContent=`Guardar ${s.length}`;
+    if(!s.length){G.tercero.value="";G.concepto.value="";G.msg.textContent=""}},
+  async guardarGrupo(){
+    if(!esAdmin())return;const G=this.G,l=faltanSoporte().filter(m=>this.sel.has(m.id));
+    const tercero=G.tercero.value.trim(),c0=G.concepto.value.trim(),concepto=enLista(c0,conceptosPago())||c0;
+    if(!l.length)return;if(!concepto){G.msg.textContent="Escribe el concepto.";G.concepto.focus();return}
+    const banco=norm(concepto)==="gastos bancarios",nit=nitDe(tercero);G.btn.disabled=true;let n=0;
+    for(const m of l){G.msg.textContent=`Guardando ${n+1} de ${l.length}…`;
+      try{await crearRegistro("pago",{fecha:m.fecha,valor:Math.abs(m.valor),tercero:tercero||(banco?"Banco":"Sin identificar"),nit,concepto,detalle:m.desc||"",movId:m.id,soporteId:null,...(banco?{sinSoporte:true}:{sinComprobante:true}),marcadoEnBloque:true});n++;this.sel.delete(m.id)}catch(e){console.warn(e)}}
+    G.btn.disabled=false;registrarActividad("Marcó pagos en bloque",`${n} · ${tercero||"—"} · ${concepto}`);
+    toast(n===l.length?`Listo: ${n} ${n===1?"salida marcada":"salidas marcadas"} como ${concepto}.`:`Se guardaron ${n} de ${l.length}. Revisa las que quedaron marcadas.`);
+    if(n===l.length){G.tercero.value="";G.concepto.value=""}G.msg.textContent="";this.refresh()},
   refresh(){
     const l=faltanSoporte();
     if(!S.loaded.banco)return this.box.replaceChildren(tablaVacia("Cargando…"));
-    if(!l.length)return this.box.replaceChildren(h("div",{class:"card"},tablaVacia("No falta ningún soporte. Todas las salidas del banco tienen su pago registrado.")));
+    if(!l.length){this.sel.clear();this.pintarBarra(l);return this.box.replaceChildren(h("div",{class:"card"},tablaVacia("No falta ningún soporte. Todas las salidas del banco tienen su pago registrado.")))}
     const total=l.reduce((s,m)=>s+Math.abs(m.valor),0);
+    const admin=esAdmin(),ids=new Set(l.map(m=>m.id));for(const id of [...this.sel])if(!ids.has(id))this.sel.delete(id);
+    let grupos=null,sug=new Map();
+    if(admin){const G=this.G;this.dls.replaceChildren(datalist("dl-terceros-pp",terceros()),datalist("dl-conceptos-pp",conceptos()));
+      const ap=aprendizajePagos();sug=new Map(l.map(m=>[m.id,sugerirPago(m,ap)]));
+      /* grupos: lo aprendido (mismo tercero y concepto) y, aparte, salidas con la misma descripción del banco que la app aún no conoce */
+      const gs=new Map();for(const m of l){const s=sug.get(m.id);let k,g;
+        if(s){k="s|"+s.tercero+"|"+s.concepto;g=gs.get(k)||{...s,movs:[]}}else{const c=claveDescBanco(m.desc);if(!c||DESC_GENERICA.test(c))continue;k="d|"+c;g=gs.get(k)||{desc:(m.desc||"").replace(/\d+/g,"").trim(),movs:[]}}
+        g.movs.push(m);gs.set(k,g)}
+      grupos=[...gs.values()].filter(g=>g.movs.length>=2).sort((a,b)=>(b.banco?1:0)-(a.banco?1:0)||b.movs.length-a.movs.length);
+      const elegir=g=>{this.sel=new Set(g.movs.map(m=>m.id));G.tercero.value=g.tercero||"";G.concepto.value=g.concepto||"";G.msg.textContent="";this.refresh();if(!g.concepto)G.concepto.focus()};
+      this.elegir=elegir;
+      const banco=grupos.filter(g=>g.banco),otros=grupos.filter(g=>!g.banco);
+      const btnG=g=>h("button",{class:"sm",title:g.base?`Aprendido: ${g.base}`:"Misma descripción del banco",onclick:()=>elegir(g)},g.concepto?[h("strong",null,g.tercero||"—")," · ",g.concepto]:[h("strong",null,g.desc)," · sin concepto aún"],` · ${g.movs.length} · ${fmt(g.movs.reduce((s,m)=>s+Math.abs(m.valor),0))}`);
+      grupos=h("div",{class:"card stack",style:"gap:8px"},h("h3",{style:"margin:0"},"Marcar en bloque"),
+        h("p",{class:"small muted",style:"margin:0"},"La app agrupa las salidas que ya conoce. Toca un grupo para marcarlas todas, revisa el tercero y el concepto arriba y guarda. También puedes marcar a mano con las casillas de la tabla."),
+        banco.length?h("div",{class:"row",style:"gap:6px"},h("button",{class:"pri sm",onclick:()=>{const ms=banco.flatMap(g=>g.movs);this.sel=new Set(ms.map(m=>m.id));G.tercero.value="Banco";G.concepto.value=enLista("Gastos bancarios",conceptosPago())||"Gastos bancarios";this.refresh()}},
+          `Todos los gastos bancarios · ${banco.reduce((s,g)=>s+g.movs.length,0)} · ${fmt(banco.reduce((s,g)=>s+g.movs.reduce((a,m)=>a+Math.abs(m.valor),0),0))}`)):null,
+        otros.length?h("div",{class:"row",style:"gap:6px"},otros.map(btnG)):null)}
+    const marcar=(m,on)=>{on?this.sel.add(m.id):this.sel.delete(m.id);
+      if(on&&this.sel.size===1&&!this.G.concepto.value){const s=sug.get(m.id);if(s){this.G.tercero.value=s.tercero||"";this.G.concepto.value=s.concepto}}this.pintarBarra(l)};
+    const todos=admin?h("input",{type:"checkbox","aria-label":"Marcar todas",checked:this.sel.size&&this.sel.size===l.length?true:null,onchange:e=>{e.target.checked?l.forEach(m=>this.sel.add(m.id)):this.sel.clear();this.refresh()}}):null;
     const msg=`Hola, de los pagos del banco faltan estos soportes (${l.length}, total ${fmt(total)}):\n`+l.map(m=>`• ${fmtF(m.fecha)} — ${fmt(Math.abs(m.valor))} — ${m.desc||"sin descripción"}`).join("\n")+"\nPor favor súbelos en la app con tercero y concepto. Gracias.";
     const pre=h("pre",{class:"msg"},msg);
     this.box.replaceChildren(
       h("div",{class:"kpis"},h("div",{class:"kpi alert"},h("span",{class:"lab"},"Soportes faltantes"),h("span",{class:"val"},String(l.length)),h("span",{class:"sub"},fmt(total))),
         h("div",{class:"kpi"},h("span",{class:"lab"},"El más antiguo"),h("span",{class:"val"},`${Math.max(0,diasEntre(l[0].fecha,hoy()))} días`),h("span",{class:"sub"},fmtF(l[0].fecha)))),
-      h("div",{class:"card"},h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha banco"),h("th",null,"Descripción del banco"),h("th",{class:"v"},"Valor"),h("th",null,"Días sin soporte"),h("th",null,""))),
-        h("tbody",null,l.map(m=>{const d=Math.max(0,diasEntre(m.fecha,hoy()));return h("tr",null,h("td",null,fmtF(m.fecha)),h("td",null,m.desc||"—"),h("td",{class:"v neg"},fmt(m.valor)),h("td",null,h("span",{class:"chip "+(d>3?"bad":d>1?"warn":"neu")},d+" días")),
+      grupos,
+      h("div",{class:"card"},h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,admin?h("th",{style:"width:28px"},todos):null,h("th",null,"Fecha banco"),h("th",null,"Descripción del banco"),h("th",{class:"v"},"Valor"),h("th",null,"Días sin soporte"),admin?h("th",null,"La app sugiere"):null,h("th",null,""))),
+        h("tbody",null,l.map(m=>{const d=Math.max(0,diasEntre(m.fecha,hoy())),s=sug.get(m.id),on=this.sel.has(m.id);let tr;
+          const cb=admin?h("input",{type:"checkbox","aria-label":"Marcar",checked:on?true:null,onchange:e=>{marcar(m,e.target.checked);tr.classList.toggle("sel",e.target.checked)}}):null;
+          return tr=h("tr",{class:on?"sel":null},admin?h("td",null,cb):null,h("td",null,fmtF(m.fecha)),h("td",null,m.desc||"—"),h("td",{class:"v neg"},fmt(m.valor)),h("td",null,h("span",{class:"chip "+(d>3?"bad":d>1?"warn":"neu")},d+" días")),
+          admin?h("td",{class:"small"},s?[s.tercero||"—"," · ",h("span",{class:"muted"},s.concepto)]:h("span",{class:"muted"},"—")):null,
           h("td",null,["admin","pagos"].includes(miRol())?h("div",{class:"row",style:"gap:6px;flex-wrap:nowrap"},h("button",{class:"sm pri",onclick:()=>subirSoportePara(m)},"Subir soporte"),h("button",{class:"sm",onclick:()=>conceptoSinSoporte(m)},"Concepto sin soporte")):null))}))))),
       h("div",{class:"card stack"},h("h3",null,"Mensaje para el grupo de WhatsApp"),pre,
         h("div",{class:"row"},h("button",{class:"pri",onclick:async()=>{try{await navigator.clipboard.writeText(msg);toast("Mensaje copiado. Pégalo en WhatsApp.")}catch(e){const r=document.createRange();r.selectNodeContents(pre);const s=getSelection();s.removeAllRanges();s.addRange(r);toast("Selecciona y copia el texto marcado.")}}},"Copiar mensaje"),
           h("button",{onclick:()=>descargar(`soportes-faltantes-${hoy()}.csv`,csv([["Fecha","Descripción banco","Referencia","Valor","Días sin soporte"],...l.map(m=>[fmtF(m.fecha),m.desc,m.ref,Math.abs(m.valor),diasEntre(m.fecha,hoy())])]))},"Descargar lista (CSV)"))));
+    if(admin)this.pintarBarra(l);else this.G.bar.hidden=true;
   }
 };
 
