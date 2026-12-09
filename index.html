@@ -1557,7 +1557,9 @@ function verFacturaFac(id){
       catch(err){toast("No se pudo subir el PDF.");e.target.disabled=false}}})),
     x?.abonos.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha del pago"),h("th",null,"Tercero del ingreso"),h("th",{class:"v"},"Valor del ingreso"),h("th",{class:"v"},"Abonado a esta factura"))),
       h("tbody",null,x.abonos.map(a=>h("tr",null,h("td",null,fmtF(a.i.fecha)),h("td",null,a.i.tercero),h("td",{class:"v"},fmt(a.i.valor)),h("td",{class:"v"},fmt(a.valor))))))):f.anulada?null:tablaVacia("Esta factura todavía no tiene abonos."),
-    msg,edita?h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar cambios"),h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular factura")):null,
+    msg,edita?h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar cambios"),
+      esAdmin()&&!f.anulada&&(f.soporteId||liqsDeFac(f).length)?h("button",{type:"button",onclick:()=>{cerrar();subirFacturasDrive([f])}},f.enDrive===firmaDrive(f)?"En Drive ✓ · subir otra vez":"Subir a Drive"):null,
+      h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular factura")):null,
     g?h("button",{type:"button",class:"link",style:"align-self:flex-start",onclick:()=>{cerrar();verClienteFac(g.k)}},"← Ver todo el cliente "+g.cliente):null),{ancho:900});
 }
 VIEWS.facturas={busca:"",
@@ -1578,7 +1580,8 @@ VIEWS.facturas={busca:"",
           h("span",{class:"small muted"},"La app lee el número, la fecha, el cliente, el NIT y el total. Revisa lo que leyó antes de guardar.")),
         this.loteBox,this.msg,this.acciones):null,
       this.driveBox,
-      h("div",{class:"card"},h("div",{class:"row between",style:"margin-bottom:10px"},h("h2",null,"Cartera por cliente"),h("div",{class:"row"},busca,h("button",{type:"button",class:"sm",onclick:()=>cargarIngresosFac()},"Actualizar"))),
+      h("div",{class:"card"},h("div",{class:"row between",style:"margin-bottom:10px"},h("h2",null,"Cartera por cliente"),h("div",{class:"row"},busca,h("button",{type:"button",class:"sm",onclick:()=>cargarIngresosFac()},"Actualizar"),
+          puede?h("button",{type:"button",class:"sm",title:"Sube a Drive (25. FACTURACIÓN) el PDF de cada factura y el Excel de su liquidación",onclick:()=>{if(!LIQ.ok)return toast("Cargando…");const pd=facPorSubirDrive();subirFacturasDrive(pd.length?pd:FAC.facs.filter(f=>!f.anulada&&(f.soporteId||liqsDeFac(f).length)))}},"Subir facturas a Drive"):null)),
         h("p",{class:"small muted",style:"margin:0 0 10px"},"Cada ingreso de un cliente, desde la fecha de su primera factura, se abona a la factura más antigua que tenga saldo. Los préstamos, intereses, reintegros, traslados y reversiones no se abonan. Abre un cliente para ver el detalle o para mandar un pago a otra factura."),
         this.resumen,this.lista),this.dls);
   },
