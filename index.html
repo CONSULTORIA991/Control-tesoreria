@@ -1703,10 +1703,48 @@ async function leerLiquidaciones(files){
   return {liqs:uno,repetidos:out.filter(l=>l.repetido).length};
 }
 /* trámites que ya aparecen en otra liquidación del mismo cliente (posible cobro doble) */
+/* ¿es el mismo trámite? Por el ID del trámite si los dos lo traen (un «N/A» o vacío no es ID); si no, por placa + tipo de trámite.
+   No es cobro doble si se cobran partes distintas: una liquidación con solo honorarios y otra con solo ingresos a terceros (caso Utilitarios). */
+const idTram=x=>{const s=String(x?.id??"").trim();return /\d/.test(s)?s.replace(/\.0+$/,""):""};
+const mismoTram=(a,b)=>{const ia=idTram(a),ib=idTram(b);if(ia&&ib)return ia===ib;return !!a.placa&&a.placa===b.placa&&norm(a.tramite)===norm(b.tramite)};
+const partesTram=x=>{const hon=Math.abs(+x.hon||0),ter=Math.abs((+x.total||0)-(+x.hon||0));return {hon:hon>=1,ter:ter>=1}};
+const seCruzan=(a,b)=>{const p=partesTram(a),q=partesTram(b);return (p.hon&&q.hon)||(p.ter&&q.ter)};
 function cobradosAntes(cliente,det,excluirId){
   const otras=LIQ.ls.filter(l=>!l.anulada&&l.id!==excluirId&&pegado(l.cliente)===pegado(cliente));const r=[];
-  for(const d of det){const o=otras.find(l=>(l.detalle||[]).some(x=>(d.id&&x.id===d.id)||(d.placa&&x.placa===d.placa&&norm(x.tramite)===norm(d.tramite))));if(o)r.push({d,l:o})}
+  for(const d of det)for(const l of otras){const x=(l.detalle||[]).find(y=>mismoTram(d,y)&&seCruzan(d,y));if(x){r.push({d,l,x});break}}
   return r;
+}
+/* ventana: qué trámites ya se habían cobrado y en cuál liquidación */
+function verDobles(dobles,titulo,quitar){let cerrar=null;
+  const fila=o=>{const f=facturaDeLiq(o.l);return h("tr",null,h("td",null,h("strong",null,o.d.placa||"—"),h("div",{class:"small muted"},idTram(o.d)?"ID "+idTram(o.d):"sin ID")),h("td",{class:"small"},o.d.tramite||"—",h("div",{class:"muted"},o.d.nombre||"")),
+    h("td",{class:"v"},fmt(o.d.total),h("div",{class:"small muted"},"hon. "+fmt(o.d.hon))),
+    h("td",null,h("button",{class:"link",onclick:()=>{cerrar();verLiquidacion(o.l.id)}},"Liquidación del "+fmtF(o.l.fecha)),h("div",{class:"small muted"},f?"Factura "+f.numero:"sin factura"),h("div",{class:"small muted"},(o.l.archivos||[]).join(" + "))),
+    h("td",{class:"v"},fmt(o.x.total),h("div",{class:"small muted"},"hon. "+fmt(o.x.hon))))};
+  cerrar=abrirModal(titulo,h("div",{class:"stack"},
+    h("p",{class:"small muted",style:"margin:0"},"Cada fila es un trámite de esta liquidación que ya aparece en otra del mismo cliente (mismo ID de trámite, o misma placa y mismo tipo de trámite cuando no hay ID). Revisa con el cliente antes de facturar."),
+    h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Placa"),h("th",null,"Trámite"),h("th",{class:"v"},"Valor ahora"),h("th",null,"Ya cobrado en"),h("th",{class:"v"},"Valor antes"))),h("tbody",null,dobles.map(fila)))),
+    quitar?h("div",{class:"row"},h("span",{style:"flex:1"}),h("button",{class:"pri",onclick:()=>{quitar();cerrar()}},`Quitar ${dobles.length===1?"este trámite":"estos "+dobles.length+" trámites"} de la carga`)):null),{ancho:1000});
+}
+/* auditoría: todos los trámites cobrados en más de una liquidación, por cliente */
+function auditoriaLiq(){
+  const ls=LIQ.ls.filter(l=>!l.anulada).sort((a,b)=>a.fecha.localeCompare(b.fecha)),out=[];
+  const porCli=new Map();for(const l of ls){const k=pegado(l.cliente);if(!porCli.has(k))porCli.set(k,[]);porCli.get(k).push(l)}
+  for(const [,g] of porCli)for(let i=0;i<g.length;i++)for(const d of g[i].detalle||[])for(let j=0;j<i;j++){const x=(g[j].detalle||[]).find(y=>mismoTram(d,y)&&seCruzan(d,y));if(x){out.push({cliente:g[i].cliente,d,l:g[i],x,lx:g[j]});break}}
+  return out;
+}
+function verAuditoriaLiq(){
+  const a=auditoriaLiq();let cerrar=null;
+  const linkL=l=>{const f=facturaDeLiq(l);return h("div",null,h("button",{class:"link",onclick:()=>{cerrar();verLiquidacion(l.id)}},fmtF(l.fecha)),h("span",{class:"small muted"}," · "+(f?"Factura "+f.numero:"sin factura")))};
+  const descargar=()=>excelAOA(`Auditoria liquidaciones ${hoy()}.xlsx`,"Cobros dobles",[["Cliente","Placa","ID trámite","Trámite","Propietario","Primera liquidación","Factura","Valor","Honorarios","Repetido en liquidación","Factura","Valor","Honorarios"],
+    ...a.map(o=>[o.cliente,o.d.placa,idTram(o.d),o.d.tramite,o.d.nombre,o.lx.fecha,facturaDeLiq(o.lx)?.numero||"",o.x.total,o.x.hon,o.l.fecha,facturaDeLiq(o.l)?.numero||"",o.d.total,o.d.hon])]);
+  const tot=a.reduce((s,o)=>s+(+o.d.total||0),0);
+  cerrar=abrirModal("Auditoría: trámites cobrados más de una vez",h("div",{class:"stack"},
+    h("p",{class:"small muted",style:"margin:0"},"Revisa todas las liquidaciones cargadas, cliente por cliente. Un trámite cuenta como repetido si tiene el mismo ID de trámite (o, sin ID, la misma placa y el mismo tipo de trámite) y se cobra la misma parte: honorarios en las dos, o ingresos a terceros en las dos. Las liquidaciones separadas de honorarios y de ingresos a terceros (como las de Utilitarios) no cuentan."),
+    a.length?h("div",{class:"status warn"},`${a.length} ${a.length===1?"trámite repetido":"trámites repetidos"} · ${fmt(tot)} en las liquidaciones más recientes.`):h("div",{class:"status ok"},"No hay trámites cobrados dos veces."),
+    a.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Cliente"),h("th",null,"Placa"),h("th",null,"Trámite"),h("th",null,"Primera vez"),h("th",{class:"v"},"Valor"),h("th",null,"Se repite en"),h("th",{class:"v"},"Valor"))),
+      h("tbody",null,a.map(o=>h("tr",null,h("td",null,o.cliente),h("td",null,h("strong",null,o.d.placa||"—"),h("div",{class:"small muted"},idTram(o.d)?"ID "+idTram(o.d):"sin ID")),h("td",{class:"small"},o.d.tramite||"—",h("div",{class:"muted"},o.d.nombre||"")),
+        h("td",null,linkL(o.lx)),h("td",{class:"v"},fmt(o.x.total)),h("td",null,linkL(o.l)),h("td",{class:"v"},fmt(o.d.total))))))):null,
+    a.length?h("div",{class:"row"},h("button",{onclick:descargar},"Descargar en Excel")):null),{ancho:1150});
 }
 function facturaDeLiq(l){return l.facturaId?FAC.facs.find(f=>f.id===l.facturaId&&!f.anulada):null}
 function estadoFacLiq(l,gs){const f=facturaDeLiq(l);if(!f)return null;const x=(gs||[]).flatMap(g=>g.fs).find(y=>y.f.id===f.id);return x?estadoFac(x):null}
@@ -1749,7 +1787,8 @@ function verLiquidacion(id){
     h("div",{class:"row",style:"gap:18px"},kpiFac("Ingresos a terceros",l.terceros),kpiFac("Honorarios",l.honorarios),kpiFac("Total",l.total),h("div",null,h("div",{class:"small muted"},"Trámites"),h("strong",{style:"font-size:18px"},String(l.tramites)))),
     h("div",{class:"small muted"},[l.zona,l.puntos].filter(Boolean).join(" · "),l.archivos?.length?h("div",null,"Archivo: "+l.archivos.join(" + ")):null),
     l.totalArchivo&&Math.abs(l.totalArchivo-l.total)>=1?h("div",{class:"status warn"},`El total escrito en el archivo era ${fmt(l.totalArchivo)}; la suma de los trámites da ${fmt(l.total)}. Revisa con el cliente.`):null,
-    dobles.length?h("div",{class:"status warn"},`${dobles.length} ${dobles.length===1?"trámite ya aparece":"trámites ya aparecen"} en otra liquidación de ${l.cliente}: `,dobles.map(x=>`${x.d.placa} (${fmtF(x.l.fecha)})`).join(", "),". Puede ser un cobro doble."):null,
+    dobles.length?h("div",{class:"status warn row between"},h("span",null,`${dobles.length} ${dobles.length===1?"trámite ya aparece":"trámites ya aparecen"} en otra liquidación de ${l.cliente}: `,dobles.map(x=>`${x.d.placa} (${fmtF(x.l.fecha)})`).join(", "),". Puede ser un cobro doble."),
+      h("button",{class:"sm",onclick:()=>{cerrar();verDobles(dobles,`${l.cliente} · liquidación del ${fmtF(l.fecha)}: ya cobrados`)}},"Ver en cuál")):null,
     h("div",{class:"row"},f?h("span",null,"Factura ",h("button",{class:"link",onclick:()=>{cerrar();verFacturaFac(f.id)}},h("strong",null,f.numero))," · ",fmt(f.total)):h("span",{class:"muted"},"Sin factura todavía"),
       edita?h("button",{class:"sm"+(f?"":" pri"),onclick:()=>{cerrar();facturaParaLiq(l)}},f?"Cambiar factura":"Poner número de factura"):null),
     h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"ID"),h("th",null,"Fecha"),h("th",null,"Placa"),h("th",null,"Propietario"),h("th",null,"Trámite"),h("th",null,"Punto"),h("th",{class:"v"},"Honorarios"),h("th",{class:"v"},"Total"))),
@@ -1766,7 +1805,7 @@ VIEWS.liquidaciones={
           h("label",{class:"f",for:"l-files"},"Excel de la liquidación que mandó el cliente (o el informe completo con la hoja Resumen)",fi),
           h("span",{class:"small muted"},"Si el cliente manda dos archivos de la misma liquidación (ingresos a terceros y honorarios), súbelos juntos: se unen solos. Antes de guardar ves el cliente, la fecha y los totales.")),
         this.prevBox):null,
-      h("div",{class:"card stack"},h("div",{class:"row between"},this.titulo,h("button",{type:"button",class:"sm",onclick:()=>this.descargar()},"Descargar informe del mes")),this.box),this.dls);
+      h("div",{class:"card stack"},h("div",{class:"row between"},this.titulo,h("div",{class:"row",style:"gap:6px"},h("button",{type:"button",class:"sm",onclick:()=>LIQ.ok?verAuditoriaLiq():toast("Cargando…")},"Auditoría de cobros dobles"),h("button",{type:"button",class:"sm",onclick:()=>this.descargar()},"Descargar informe del mes"))),this.box),this.dls);
   },
   async cargar(files){
     if(!files.length)return;this.prevBox.replaceChildren(h("div",{class:"small muted"},"Leyendo…"));
@@ -1780,7 +1819,8 @@ VIEWS.liquidaciones={
       const dob=cobradosAntes(l.cliente,l.det),inc=h("input",{type:"checkbox",checked:l.incluir?true:null,"aria-label":"Incluir",onchange:e=>{l.incluir=e.target.checked;l.tocado=true;this.pintarBoton()}});
       const cli=h("input",{value:l.cliente,list:"dl-clientes-l",style:"min-width:150px",onchange:e=>{l.cliente=e.target.value.trim();this.pintarPrev()}}),fe=h("input",{type:"date",value:l.fecha||"",onchange:e=>{l.fecha=e.target.value;this.pintarBoton()}});
       const avisos=[ya?h("span",{class:"chip warn"},`Ya está cargada (${fmtF(ya.fecha)})`):null,!l.fecha?h("span",{class:"chip bad"},"Falta la fecha"):null,
-        l.pie&&Math.abs(l.pie-s.total)>=1?h("span",{class:"chip warn"},`El archivo dice ${fmt(l.pie)}`):null,dob.length&&!ya?h("span",{class:"chip warn"},`${dob.length} ya ${dob.length===1?"cobrado":"cobrados"} antes`):null];
+        l.pie&&Math.abs(l.pie-s.total)>=1?h("span",{class:"chip warn"},`El archivo dice ${fmt(l.pie)}`):null,dob.length&&!ya?h("button",{type:"button",class:"chip warn",style:"cursor:pointer;border:0",title:"Ver en cuál liquidación",onclick:()=>verDobles(dob,`${l.cliente}: ${dob.length===1?"trámite ya cobrado":"trámites ya cobrados"} antes`,
+          ()=>{const q=new Set(dob.map(o=>o.d));l.det=l.det.filter(d=>!q.has(d));l.pie=null;l.tocado=true;if(!l.det.length)l.incluir=false;this.pintarPrev()})},`${dob.length} ya ${dob.length===1?"cobrado":"cobrados"} antes · ver`):null];
       return h("tr",null,h("td",null,inc),h("td",null,cli,h("div",{class:"small muted"},l.origen)),h("td",null,fe),h("td",null,String(s.tramites)),h("td",{class:"v"},fmt(s.terceros)),h("td",{class:"v"},fmt(s.honorarios)),h("td",{class:"v"},h("strong",null,fmt(s.total))),h("td",null,avisos))});
     this.btnG=h("button",{class:"pri",onclick:()=>this.guardar()});this.msgG=h("span",{class:"small muted"});
     this.prevBox.replaceChildren(this.repetidos?h("div",{class:"small muted"},`${this.repetidos} ${this.repetidos===1?"archivo repetido se omitió":"archivos repetidos se omitieron"}.`):"",
