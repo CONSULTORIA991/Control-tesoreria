@@ -229,12 +229,30 @@ const EXT={"image/png":"png","image/jpeg":"jpg","image/webp":"webp","application
 function comprimir(blob){return new Promise(ok=>{if(!/^image\//.test(blob.type)||blob.size<500*1024)return ok(blob);
   const u=URL.createObjectURL(blob);const im=new Image();im.onload=()=>{const s=Math.min(1,1800/Math.max(im.width,im.height));const c=document.createElement("canvas");c.width=Math.round(im.width*s);c.height=Math.round(im.height*s);
     const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);c.toBlob(b=>ok(b&&b.size<blob.size?b:blob),"image/jpeg",0.85)};im.onerror=()=>ok(blob);im.src=u})}
+/* PDF escaneados (pesan 2-3 MB): se vuelven a armar con cada página como imagen liviana. Solo se usa si queda al menos 40 % más pequeño;
+   los PDF de texto (facturas electrónicas) casi siempre pesan poco y se dejan como vienen. */
+async function comprimirPdf(blob){
+  try{if(blob.type!=="application/pdf"||blob.size<400*1024)return blob;
+    const base="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
+    await cargarScript(base+"pdf.min.js");await cargarScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+    const lib=window.pdfjsLib;lib.GlobalWorkerOptions.workerSrc=base+"pdf.worker.min.js";
+    const pdf=await lib.getDocument({data:new Uint8Array(await blob.arrayBuffer())}).promise;if(pdf.numPages>40)return blob;
+    let out=null;
+    for(let i=1;i<=pdf.numPages;i++){const pg=await pdf.getPage(i),v0=pg.getViewport({scale:1}),s=Math.min(2,1700/Math.max(v0.width,v0.height)),vp=pg.getViewport({scale:s});
+      const c=document.createElement("canvas");c.width=Math.round(vp.width);c.height=Math.round(vp.height);const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);
+      await pg.render({canvasContext:x,viewport:vp}).promise;const w=v0.width,hh=v0.height,o=w>hh?"l":"p";
+      if(!out)out=new window.jspdf.jsPDF({unit:"pt",format:[w,hh],orientation:o,compress:true});else out.addPage([w,hh],o);
+      out.addImage(c.toDataURL("image/jpeg",0.62),"JPEG",0,0,w,hh)}
+    const b=out.output("blob");return b.size<blob.size*0.6?new Blob([b],{type:"application/pdf"}):blob}
+  catch(e){console.warn("comprimir pdf",e);return blob}
+}
 const urls=new Map();
 async function urlSoporte(id){if(urls.has(id))return urls.get(id);const r=await sb.storage.from("soportes").createSignedUrl(id,3600);const u=r.data?.signedUrl||"";if(u)urls.set(id,u);return u}
 window.TES_URL_SOPORTE=id=>urlSoporte(id).catch(()=>"");
+window.TES_BORRAR_SOPORTES=async ids=>{const r=await sb.storage.from("soportes").remove(ids);if(r.error)throw new Error(r.error.message);ids.forEach(i=>urls.delete(i));return r.data||[]};
 const assets={
   async upload(blob,opt){let type=(opt&&opt.type)||blob.type;if(!EXT[type])throw E("unsupported_type","Tipo de archivo no permitido");
-    const b=await comprimir(blob);if(b!==blob)type="image/jpeg";if(b.size>10*1024*1024)throw E("too_large","Máximo 10 MB");
+    let b=await comprimir(blob);if(b!==blob)type="image/jpeg";if(type==="application/pdf")b=await comprimirPdf(b);if(b.size>10*1024*1024)throw E("too_large","Máximo 10 MB");
     const id=`${TES.empresa}/${uuid()}.${EXT[type]}`;const r=await sb.storage.from("soportes").upload(id,b,{contentType:type,upsert:false});if(r.error)throw E("upstream_error",r.error.message);
     return {id,url:await urlSoporte(id),sizeBytes:b.size,contentType:type}},
   async list(){return {assets:[],usage:{files:0,bytes:0,maxFiles:0,maxBytes:0}}},async delete(){return {deleted:false}}
@@ -645,24 +663,49 @@ const TES_DRIVE={
       h("div",{class:"small muted"},"Google Drive para escritorio sube los archivos a la nube solo; si son muchos tarda unos minutos en verse en drive.google.com.")),{ancho:560})}
 };
 window.TES_DRIVE=TES_DRIVE;
-async function subirSoportesDrive(){
-  const mes=S.mes;const ext=p=>String(p.soporteId).split(".").pop();
-  const l=S.pagos.filter(p=>p.mes===mes&&!p.anulado&&p.soporteId).sort((a,b)=>(a.fecha+a.id).localeCompare(b.fecha+b.id));
-  if(!l.length)return toast("No hay pagos con soporte en "+mesNombre(mes)+".");
-  /* nombre: fecha - a quién se le pagó; si se repite el mismo día se numera (2), (3)… */
-  const usados=new Map(),plan=l.map(p=>{const c=TES_DRIVE.limpia(p.concepto||"SIN CONCEPTO").toUpperCase(),b=`${p.fecha} - ${TES_DRIVE.limpia(p.tercero||"Sin tercero")}`,k=c+"|"+norm(b),n=(usados.get(k)||0)+1;usados.set(k,n);
-    return {p,c,nombre:`${b}${n>1?` (${n})`:""}.${ext(p)}`}});
-  TES_DRIVE.dialogo({clave:"pagos",titulo:"Subir soportes a Drive",etiqueta:`Subir ${l.length} soportes`,
-    texto:`Se suben los soportes de los pagos de ${mesNombre(mes)} (${l.length}) a la carpeta del mes, en una carpeta por concepto, con el nombre «fecha - a quién se le pagó». Los que ya estén en Drive no se repiten.`,
+/* plan de nombres de los soportes de pagos de un mes: carpeta por concepto, «fecha - a quién se le pagó», (2), (3)… si se repite.
+   Incluye los ya pasados a Drive para que la numeración no cambie. */
+function planSoportesMes(pagos,mes){const ext=p=>String(p.soporteId).split(".").pop();
+  const l=pagos.filter(p=>p.mes===mes&&!p.anulado&&p.soporteId).sort((a,b)=>(a.fecha+a.id).localeCompare(b.fecha+b.id));
+  const usados=new Map();return l.map(p=>{const c=TES_DRIVE.limpia(p.concepto||"SIN CONCEPTO").toUpperCase(),b=`${p.fecha} - ${TES_DRIVE.limpia(p.tercero||"Sin tercero")}`,k=c+"|"+norm(b),n=(usados.get(k)||0)+1;usados.set(k,n);
+    return {p,c,nombre:`${b}${n>1?` (${n})`:""}.${ext(p)}`}})}
+/* sube los soportes del mes a Drive; con liberar=true además comprueba que en Drive quedó el mismo archivo (mismo tamaño),
+   lo anota en el pago (soporteDrive) y lo borra de la app para liberar espacio */
+async function correrSoportesDrive(raiz,pagos,mes,{liberar,av}={}){
+  const plan=planSoportesMes(pagos,mes).filter(t=>!t.p.soporteDrive);
+  const dAnio=await TES_DRIVE.anio(raiz,mes.slice(0,4)),dMes=await TES_DRIVE.mes(dAnio,mes),cache=new Map();let i=0,sub=0,ya=0,err=0,lib=0;
+  const base=`${raiz.name}${dAnio!==raiz?" / "+dAnio.name:""} / ${dMes.name}`;
+  const carpeta=c=>{if(!cache.has(c))cache.set(c,TES_DRIVE.sub(dMes,c));return cache.get(c)};
+  const tam=async(d,n)=>{try{return (await (await d.getFileHandle(n)).getFile()).size}catch(e){return -1}};
+  const uno=async t=>{try{const d=await carpeta(t.c);let enDrive=await tam(d,t.nombre);
+      if(enDrive<0||liberar){const u=await window.TES_URL_SOPORTE(t.p.soporteId);if(!u)throw new Error("sin enlace");const r=await fetch(u);if(!r.ok)throw new Error("descarga "+r.status);const b=await r.blob();
+        if(enDrive<0){await TES_DRIVE.escribir(d,t.nombre,b);sub++;enDrive=await tam(d,t.nombre)}else ya++;
+        if(liberar){if(enDrive!==b.size)throw new Error(`en Drive pesa ${enDrive}, en la app ${b.size}`);
+          await S.db.doc("pagos/"+t.p.id).update({soporteDrive:`${base} / ${d.name} / ${t.nombre}`,soporteDriveEn:nowISO()});
+          await window.TES_BORRAR_SOPORTES([t.p.soporteId]);lib++}}
+      else ya++}
+    catch(e){err++;console.warn("drive",t.nombre,e)}
+    av?.(`${liberar?"Pasando a Drive":"Subiendo"}… ${sub+ya+err} de ${plan.length}`)};
+  await Promise.all(Array.from({length:4},async()=>{while(i<plan.length)await uno(plan[i++])}));
+  if(liberar){S.archivar=null;if(lib)registrarActividad("Pasó soportes a Drive",`${mesNombre(mes)}: ${lib} soportes borrados de la app`)}
+  return {errores:err,liberados:lib,texto:`${mesNombre(mes)} en «${base}»: ${sub} subidos${ya?`, ${ya} ya estaban`:""}${liberar?`, ${lib} borrados de la app`:""}${err?`, ${err} con problema (vuelve a intentarlo)`:""}.`};
+}
+async function subirSoportesDrive(opc={}){
+  const mes=opc.mes||S.mes,liberar=!!opc.liberar;
+  const pagos=opc.pagos||S.pagos,pend=planSoportesMes(pagos,mes).filter(t=>!t.p.soporteDrive).length;
+  if(!pend)return toast(liberar?`Los soportes de ${mesNombre(mes)} ya están en Drive.`:"No hay pagos con soporte en "+mesNombre(mes)+".");
+  TES_DRIVE.dialogo({clave:"pagos",titulo:liberar?"Pasar soportes a Drive y liberar espacio":"Subir soportes a Drive",etiqueta:liberar?`Pasar ${pend} soportes`:`Subir ${pend} soportes`,
+    texto:liberar?`Los soportes de ${mesNombre(mes)} (${pend}) se copian a Drive (carpeta del mes, una carpeta por concepto, «fecha - a quién se le pagó»). Cada uno se compara con el de Drive y, si es el mismo, se borra de la app: en el pago queda escrito en qué carpeta de Drive está.`
+      :`Se suben los soportes de los pagos de ${mesNombre(mes)} (${pend}) a la carpeta del mes, en una carpeta por concepto, con el nombre «fecha - a quién se le pagó». Los que ya estén en Drive no se repiten.`,
     ayudaCarpeta:"en la izquierda toca «Acceso rápido» y elige «4. SOPORTES DE PAGOS» (o en Google Drive G: → TRANSIAPP SAS → 4. SOPORTES DE PAGOS); presiona «Seleccionar carpeta» y luego «Permitir».",
-    correr:async(raiz,av)=>{const dAnio=await TES_DRIVE.anio(raiz,mes.slice(0,4)),dMes=await TES_DRIVE.mes(dAnio,mes),cache=new Map();let i=0,sub=0,ya=0,err=0;
-      const carpeta=c=>{if(!cache.has(c))cache.set(c,TES_DRIVE.sub(dMes,c));return cache.get(c)};
-      const uno=async t=>{try{const d=await carpeta(t.c);if(await TES_DRIVE.existe(d,t.nombre)){ya++;return}
-        const u=await window.TES_URL_SOPORTE(t.p.soporteId);if(!u)throw new Error("sin enlace");const r=await fetch(u);if(!r.ok)throw new Error("descarga "+r.status);
-        await TES_DRIVE.escribir(d,t.nombre,await r.blob());sub++}catch(e){err++;console.warn("drive",t.nombre,e)}
-        av(`Subiendo… ${sub+ya+err} de ${plan.length}`)};
-      await Promise.all(Array.from({length:4},async()=>{while(i<plan.length)await uno(plan[i++])}));
-      return {errores:err,texto:`${mesNombre(mes)} en «${raiz.name}${dAnio!==raiz?" / "+dAnio.name:""} / ${dMes.name}»: ${sub} subidos${ya?`, ${ya} ya estaban`:""}${err?`, ${err} no se pudieron subir (vuelve a intentarlo)`:""}.`}}})
+    correr:(raiz,av)=>correrSoportesDrive(raiz,pagos,mes,{liberar,av})})
+}
+/* meses que ya deben pasar a Drive: los soportes se guardan en la app como máximo hasta el mes siguiente */
+async function mesesPorArchivar(){
+  if(!esAdmin())return [];const lim=addMes(hoy().slice(0,7),-1);/* se queda el mes actual y el anterior */
+  const s=await S.db.collection("pagos").get();const ps=s.docs.map(d=>({id:d.id,...d.data()}));
+  const m=new Map();for(const p of ps)if(p.soporteId&&!p.soporteDrive&&!p.anulado&&p.mes&&p.mes<lim)m.set(p.mes,(m.get(p.mes)||0)+1);
+  return [...m].sort().map(([mes,n])=>({mes,n,pagos:ps}));
 }
 /* ---- Facturación en Drive: TRANSIAPP SAS / 25. FACTURACIÓN / <número de factura> / PDF de la factura + Excel de su liquidación.
    La primera vez se elige la carpeta (Chrome/Edge con Google Drive para escritorio). Después, cada factura o liquidación nueva se sube sola
@@ -904,6 +947,7 @@ function conceptoSinSoporte(m){
 }
 function vistaSoporte(r){
   if(!r.soporteId)return h("span",{class:"muted small"},r.sinSoporte?"No requiere soporte":r.sinComprobante?"Registrado sin comprobante":"Sin soporte");
+  if(r.soporteDrive)return h("span",{class:"small"},"Guardado en Google Drive: ",h("strong",null,r.soporteDrive));
   const esImg=String(r.soporteTipo||"").startsWith("image/");
   const a=h("a",{target:"_blank",rel:"noopener"},esImg?h("img",{alt:"Soporte",style:"max-height:260px;border-radius:6px;border:1px solid var(--line)"}):`Abrir soporte (${r.soporteNombre||"PDF"})`);
   window.TES_URL_SOPORTE(r.soporteId).then(u=>{if(!u)return;a.href=u;if(esImg)a.firstChild.src=u});
@@ -1216,7 +1260,8 @@ VIEWS.pagos={busca:"",
     const busca=h("input",{id:"p-busca",type:"search",placeholder:"Buscar tercero o concepto",style:"max-width:260px",oninput:e=>{this.busca=e.target.value;this.refresh()}});
     this.movBox=h("div");
     el.append(h("div",{class:"card stack"},h("div",{class:"row between"},h("h2",null,"Registrar pagos"),h("button",{type:"button",onclick:()=>conceptoSinSoporte(null)},"Registrar pago sin comprobante")),this.movBox,zona,this.loteBox,this.msg,this.acciones),
-      h("div",{class:"card"},h("div",{class:"row between",style:"margin-bottom:12px"},h("h2",{id:"pt"},"Pagos"),h("div",{class:"row"},busca,["admin","pagos"].includes(miRol())?h("button",{type:"button",onclick:()=>subirSoportesDrive()},"Subir soportes a Drive"):null)),this.resumen,this.lista),this.dls);
+      h("div",{class:"card"},h("div",{class:"row between",style:"margin-bottom:12px"},h("h2",{id:"pt"},"Pagos"),h("div",{class:"row"},busca,["admin","pagos"].includes(miRol())?h("button",{type:"button",onclick:()=>subirSoportesDrive()},"Subir soportes a Drive"):null,
+          esAdmin()?h("button",{type:"button",title:"Copia a Drive los soportes de este mes y los borra de la app para liberar espacio",onclick:()=>subirSoportesDrive({liberar:true})},"Pasar a Drive y liberar espacio"):null)),this.resumen,this.lista),this.dls);
     if(S.prefill?.mov){this.movPendiente=S.prefill.mov;S.prefill=null;
       this.movBox.replaceChildren(h("div",{class:"status info"},`Sube el comprobante de la salida del banco del ${fmtF(this.movPendiente.fecha)} · ${this.movPendiente.desc||""} · ${fmt(this.movPendiente.valor)}`))}
   },
@@ -2674,6 +2719,10 @@ function itemsAlertas(){
     const regs=[...(r!=="ingresos"?S.pagos.filter(p=>!p.sinSoporte):[]),...(r!=="pagos"?S.ingresos:[])].filter(x=>!x.anulado&&x.fecha<=lim&&!S.conc.recMov.has(x.id));
     if(regs.length)it.push({c:"warn",t:`${regs.length} ${regs.length===1?"registro que no aparece":"registros que no aparecen"} en el banco`,s:`El banco está cargado hasta el ${fmtF(ult)}. Revisa el valor y la fecha; algunas transferencias aparecen al día siguiente.`,tab:r==="admin"?"resumen":r})}
   if(modAct!=="conc"&&["admin","rrhh"].includes(r)&&window.rhAlertas){try{it.push(...window.rhAlertas())}catch(e){console.warn("alertas rh",e)}}
+  /* soportes que ya cumplieron su tiempo en la app: pasarlos a Drive para no llenar el espacio (se revisa una vez por sesión) */
+  if(!enRH&&r==="admin"){if(!S.archivar){S.archivar={l:[]};mesesPorArchivar().then(l=>{S.archivar.l=l;if(l.length&&S.tab==="inicio")refrescar()}).catch(()=>{})}
+    for(const a of S.archivar.l)it.push({c:"warn",t:`Pasar a Drive los soportes de ${mesNombre(a.mes)}`,s:`${a.n} soportes. Se copian a 4. SOPORTES DE PAGOS y se borran de la app para que no se llene el espacio.`,
+      fn:()=>subirSoportesDrive({mes:a.mes,liberar:true,pagos:a.pagos})})}
   return it;
 }
 function pantallaPendiente(){
