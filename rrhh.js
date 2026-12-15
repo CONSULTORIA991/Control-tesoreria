@@ -824,10 +824,21 @@ async function carpetaEmpleado(dq,L){
   for await(const [n,x] of dq.entries())if(x.kind==="directory"){const t=tok(n),p=t.filter(w=>mio.has(w)).length;if(p>=Math.min(2,t.length)&&p>pts){mejor=x;pts=p}}
   return mejor||dq.getDirectoryHandle(window.TES_DRIVE.limpia(nombreCorto(L.nombre)),{create:true});
 }
+/* «Desprendible de nomina Karen Sanguino 1 quincena de diciembre.pdf» */
+const archivoDesprendible=(L,per)=>window.TES_DRIVE.limpia(`Desprendible de nomina ${nombreCorto(L.nombre)} ${per.q} quincena de ${MESES[+per.mes.slice(5,7)-1].toLowerCase()}`)+".pdf";
+/* un PDF por empleado, cada uno con su nombre (el navegador puede pedir una vez permiso para descargar varios archivos) */
+async function descargarDesprendibles(per,filas,btn){
+  const f=filas.filter(L=>L.neto>0||L.devengado>0);if(!f.length)return toast("No hay desprendibles en esta quincena.");
+  const txt=btn?.textContent;if(btn)btn.disabled=true;let ok=0;
+  try{for(const L of f){if(btn)btn.textContent=`Generando ${ok+1} de ${f.length}…`;await guardarArchivo(archivoDesprendible(L,per),await desprendiblePDF(L,per));ok++;await new Promise(r=>setTimeout(r,350))}
+    toast(`${ok} desprendibles descargados, un PDF por empleado.`)}
+  catch(e){toast("Se detuvo en el desprendible "+(ok+1)+": "+(e?.message||e))}
+  finally{if(btn){btn.disabled=false;btn.textContent=txt}}
+}
 function subirNominaDrive(per,filas){
   const f=filas.filter(L=>L.neto>0||L.devengado>0),D=window.TES_DRIVE,Mes=tituloNombre(MESES[+per.mes.slice(5,7)-1]),ult=+per.hasta.slice(8,10);
   if(!f.length)return toast("No hay desprendibles en esta quincena.");
-  const archivo=L=>D.limpia(`Nomina ${per.q}_Quincena ${Mes} ${nombreCorto(L.nombre)}`)+".pdf";
+  const archivo=L=>archivoDesprendible(L,per);
   D.dialogo({clave:"nomina",titulo:"Subir nómina a Drive",etiqueta:`Subir ${f.length} desprendibles`,
     texto:`Se guardan en PDF los desprendibles de la ${per.nombre} (${f.length}): NOMINA → mes → carpeta «${per.q===1?15:Math.min(ult,30)} de ${Mes}» → carpeta de cada empleado. Si un empleado ya tiene un desprendible subido a mano en esa carpeta, no se le agrega otro.`,
     ayudaCarpeta:"en la izquierda toca «Acceso rápido» y elige «5. TALENTO HUMANO» (o en Google Drive G: → TRANSIAPP SAS → 5. TALENTO HUMANO); presiona «Seleccionar carpeta» y luego «Permitir». La app entra sola al año, a NOMINA y al mes.",
@@ -871,11 +882,12 @@ VIEWS.rh_nomina={q:null,
     this.box.replaceChildren(estado,
       h("div",{class:"kpis"},kpi("Empleados",String(f.length),`${fmtF(per.desde)} a ${fmtF(per.hasta)}`),kpi("Total devengado",fmt(T("devengado"))),kpi("Deducciones",fmt(T("deducciones")),"salud, pensión y descuentos"),kpi("Neto a pagar",fmt(T("neto")),"lo que sale del banco")),
       h("div",{class:"card"},h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Empleado"),h("th",{class:"v"},"Días"),h("th",{class:"v"},"Básico"),h("th",{class:"v"},"Aux. transporte"),h("th",{class:"v"},"Extras"),h("th",{class:"v"},"Otros pagos"),h("th",{class:"v"},"Devengado"),h("th",{class:"v"},"Salud y pensión"),h("th",{class:"v"},"Otros desc."),h("th",{class:"v"},"Neto a pagar"))),
-        h("tbody",null,f.map(L=>h("tr",{class:"click",title:"Ver el desprendible",onclick:()=>{const d=h("div",{class:"papel"});d.innerHTML=desprendible(L,per);abrirModal("Desprendible de "+L.nombre,h("div",{class:"stack"},d,h("div",{class:"row"},h("button",{class:"pri",onclick:()=>imprimir(`Nomina ${per.q}_${per.mes} ${L.nombre}`,[desprendible(L,per)])},"Imprimir o guardar en PDF"),h("button",{onclick:()=>descargarWord(`Nomina ${per.q}_${per.mes} ${L.nombre}`.replace(/[\\/:*?"<>|]/g,""),[desprendible(L,per)])},"Descargar en Word"))),{ancho:820})}},
+        h("tbody",null,f.map(L=>h("tr",{class:"click",title:"Ver el desprendible",onclick:()=>{const d=h("div",{class:"papel"});d.innerHTML=desprendible(L,per);abrirModal("Desprendible de "+L.nombre,h("div",{class:"stack"},d,h("div",{class:"row"},h("button",{class:"pri",onclick:()=>imprimir(archivoDesprendible(L,per).replace(/\.pdf$/,""),[desprendible(L,per)])},"Imprimir"),h("button",{onclick:ev=>descargarDesprendibles(per,[L],ev.currentTarget)},"Descargar PDF"),h("button",{onclick:()=>descargarWord(`Nomina ${per.q}_${per.mes} ${L.nombre}`.replace(/[\\/:*?"<>|]/g,""),[desprendible(L,per)])},"Descargar en Word"))),{ancho:820})}},
           h("td",null,h("strong",null,L.nombre),L.vinculacion==="servicios"?h("span",{class:"chip info",style:"margin-left:6px"},"Prestación de servicios"):null,L.detalle?.length?h("div",{class:"small muted"},L.detalle.join(" · ")):null),h("td",{class:"v"},String(L.diasTrab)+(L.diasTrab!==L.dias?` de ${L.dias}`:"")),h("td",{class:"v"},fmt(L.basico)),h("td",{class:"v"},fmt(L.aux)),h("td",{class:"v"},fmt(L.extras)),h("td",{class:"v"},fmt(L.ausPag+L.incap+L.comis+L.noSal)),
           h("td",{class:"v"},fmt(L.devengado)),h("td",{class:"v neg"},fmt(L.salud+L.pension+L.fsp)),h("td",{class:"v neg"},fmt(L.desc)),h("td",{class:"v"},h("strong",null,fmt(L.neto)))))),
         h("tfoot",null,h("tr",null,h("th",null,"Total"),h("th",null,""),h("th",{class:"v"},fmt(T("basico"))),h("th",{class:"v"},fmt(T("aux"))),h("th",{class:"v"},fmt(T("extras"))),h("th",{class:"v"},fmt(T("ausPag")+T("incap")+T("comis")+T("noSal"))),h("th",{class:"v"},fmt(T("devengado"))),h("th",{class:"v"},fmt(T("salud")+T("pension")+T("fsp"))),h("th",{class:"v"},fmt(T("desc"))),h("th",{class:"v"},fmt(T("neto")))))))),
-      h("div",{class:"row"},h("button",{class:"pri",onclick:aExcel},"Descargar nómina en Excel"),h("button",{onclick:()=>imprimir("Desprendibles de nómina "+per.id,f.map(L=>desprendible(L,per)))},"Desprendibles de todos (imprimir o PDF)"),
+      h("div",{class:"row"},h("button",{class:"pri",onclick:aExcel},"Descargar nómina en Excel"),h("button",{onclick:ev=>descargarDesprendibles(per,f,ev.currentTarget)},"Descargar desprendibles (un PDF por empleado)"),
+        h("button",{onclick:()=>imprimir("Desprendibles de nómina "+per.id,f.map(L=>desprendible(L,per)))},"Imprimir todos (uno por hoja)"),
         h("button",{onclick:()=>subirNominaDrive(per,f)},"Subir a Drive"),
         N.cerrada?(esAdmin()&&!N.doc.enviada?h("button",{onclick:aConciliacion},"Enviar pagos a Conciliación"):null):h("button",{onclick:ev=>confirmarEnPagina(ev.currentTarget,"Confirmar cierre",cerrar)},"Cerrar quincena")),
       h("div",{class:"small muted"},`Valores usados: salario mínimo ${fmt(p.smmlv)}, auxilio de transporte ${fmt(p.auxTransporte)} (para salarios hasta 2 mínimos), salud 4 % y pensión 4 % a cargo del empleado. Se cambian en Ajustes. La retención en la fuente y la liquidación de prestaciones no se calculan aquí.`));
