@@ -23,6 +23,7 @@ function iniciar(){
   sub("rh_empleados",l=>{RH.emp=l;RH.ok.emp=true});
   sub("rh_novedades",l=>{RH.nov=l;RH.ok.nov=true});
   sub("rh_nomina",l=>{RH.nomina=Object.fromEntries(l.map(x=>[x.id,x]))});
+  sub("rh_prestaciones",l=>{RH.prest=Object.fromEntries(l.map(x=>[x.id,x]))});
   sub("rh_planillas",l=>{RH.planillas=l});
   sub("rh_documentos",l=>{RH.docs=l});
   sub("rh_config",l=>{const m=Object.fromEntries(l.map(x=>[x.id,x]));RH.empresa=m.empresa||{};RH.param=m.parametros||{};RH.ok.cfg=true});
@@ -891,6 +892,131 @@ VIEWS.rh_nomina={q:null,
         h("button",{onclick:()=>subirNominaDrive(per,f)},"Subir a Drive"),
         N.cerrada?(esAdmin()&&!N.doc.enviada?h("button",{onclick:aConciliacion},"Enviar pagos a Conciliación"):null):h("button",{onclick:ev=>confirmarEnPagina(ev.currentTarget,"Confirmar cierre",cerrar)},"Cerrar quincena")),
       h("div",{class:"small muted"},`Valores usados: salario mínimo ${fmt(p.smmlv)}, auxilio de transporte ${fmt(p.auxTransporte)} (para salarios hasta 2 mínimos), salud 4 % y pensión 4 % a cargo del empleado. Se cambian en Ajustes. La retención en la fuente y la liquidación de prestaciones no se calculan aquí.`));
+  }
+};
+
+/* ---------- primas y cesantías ----------
+   Prima de servicios (art. 306 CST): un salario por año, en dos pagos. Base × días trabajados del semestre ÷ 360.
+   Cesantías (art. 249): base × días del año ÷ 360. Intereses (Ley 52 de 1975): cesantías × días × 12 % ÷ 360.
+   Base = salario (o su promedio si cambió en los últimos 3 meses) + promedio de horas extra y comisiones
+   + auxilio de transporte si gana hasta 2 salarios mínimos. No cuentan los días de licencia no remunerada,
+   suspensión ni ausencia sin justificar. Los contratistas por prestación de servicios no tienen prestaciones. */
+function periodoPrest(tipo,anio,sem){
+  if(tipo==="prima")return {tipo,anio,sem,id:`prima-${anio}-${sem}`,desde:sem===1?`${anio}-01-01`:`${anio}-07-01`,hasta:sem===1?`${anio}-06-30`:`${anio}-12-31`,
+    nombre:`Prima de servicios del ${sem===1?"primer":"segundo"} semestre de ${anio}`,corto:`${sem} semestre ${anio}`,limite:sem===1?`${anio}-06-30`:`${anio}-12-20`};
+  return {tipo,anio,id:`cesantias-${anio}`,desde:`${anio}-01-01`,hasta:`${anio}-12-31`,nombre:`Cesantías e intereses de ${anio}`,corto:String(anio),limite:`${+anio+1}-02-14`,limiteInt:`${+anio+1}-01-31`};
+}
+/* días comerciales (año de 360) de la parte común de dos rangos, aunque cruce varios meses */
+function dias360Rango(desde,hasta,ini,fin){const a=desde>ini?desde:ini,b=hasta<fin?hasta:fin;if(!a||!b||a>b)return 0;
+  const fb=b===`${b.slice(0,7)}-${pad(ultimoDia(b.slice(0,7)))}`?`${b.slice(0,8)}30`:b;return Math.max(0,dias360(a,fb))}
+function liquidarPrest(e,per,p){
+  if(esServ(e))return null;const fin0=e.fechaRetiro&&e.fechaRetiro<per.hasta?e.fechaRetiro:per.hasta;
+  if(!activoEn(e,per.desde,per.hasta))return null;
+  const diasCom=dias360Rango;
+  const ini=(e.fechaIngreso||per.desde)>per.desde?e.fechaIngreso:per.desde,dc=diasCom(ini,fin0,per.desde,per.hasta);if(!dc)return null;
+  let dNo=0,variable=0;const det=[];
+  for(const n of RH.nov){if(n.empleadoId!==e.id||n.anulado)continue;const t=NOV[n.tipo];if(!t)continue;
+    if(t.dias&&t.pago===0){const d=diasCom(n.desde,n.hasta||n.desde,ini,fin0);if(d){dNo+=d;det.push(`${t.l}: ${d} ${d===1?"día":"días"} no cuentan`)}}
+    else if((n.tipo==="horas_extra"||t.salarial)&&n.desde>=ini&&n.desde<=fin0){const v=n.tipo==="horas_extra"&&!(Number(n.valor)>0)?valorHorasExacto(n,salarioEn(e,n.desde),p):Number(n.valor)||0;variable+=v}}
+  const dias=Math.max(0,dc-dNo);if(!dias)return null;
+  /* salario: el vigente al corte; si cambió en los últimos 3 meses, el promedio del período */
+  const salFin=salarioEn(e,fin0),hace3=addDias(fin0,-90);
+  const cambio=RH.nov.some(n=>n.empleadoId===e.id&&!n.anulado&&n.tipo==="cambio_salario"&&n.desde>hace3&&n.desde<=fin0);
+  let sal=salFin;if(cambio){let s=0,dd=0;for(let m=ini.slice(0,7);m<=fin0.slice(0,7);m=addMesRH(m)){const a=`${m}-01`,b=`${m}-${pad(ultimoDia(m))}`,d=diasCom(ini,fin0,a,b);if(d){s+=d*salarioEn(e,b<fin0?b:fin0);dd+=d}}sal=dd?s/dd:salFin;det.push("Salario promedio: cambió en los últimos 3 meses")}
+  const promVar=variable/dias*30,aux=salFin<=2*p.smmlv?p.auxTransporte:0,base=sal+promVar+aux,r=x=>Math.round(Math.round(x*100)/100);
+  const L={empleadoId:e.id,nombre:nombreEmp(e),documento:e.documento||"",tipoDoc:e.tipoDoc||"CC",cargo:e.cargo||"",fechaIngreso:e.fechaIngreso||"",fechaRetiro:e.fechaRetiro||"",fondo:e.cesantias||"",
+    desde:ini,hasta:fin0,dias,diasNo:dNo,salario:r(sal),variable:r(variable),promVar:r(promVar),aux:r(aux),base:r(base),detalle:det};
+  if(per.tipo==="prima")L.valor=r(base*dias/360);
+  else{L.cesantias=r(base*dias/360);L.intereses=r(base*dias/360*dias*0.12/360);L.valor=L.cesantias+L.intereses}
+  return L;
+}
+const addMesRH=m=>{const [y,mo]=m.split("-").map(Number);return mo===12?`${y+1}-01`:`${y}-${pad(mo+1)}`};
+function prestDe(per){const doc=RH.prest?.[per.id];if(doc?.estado==="cerrada")return {cerrada:true,doc,filas:doc.filas||[]};
+  const p=P();return {cerrada:false,doc,filas:RH.emp.slice().sort(porNombre).map(e=>liquidarPrest(e,per,p)).filter(Boolean)}}
+const ccF=d=>/^\d+$/.test(soloNum(d))?numF.format(Number(soloNum(d))):(d||"");
+/* formato para firmar */
+function formatoPrest(L,per,fechaPago){
+  const E=RH.empresa||{},v=valores(null,{}),$=x=>"$"+numF.format(x||0),fila=(a,b,neg)=>`<tr><td>${neg?"<strong>":""}${escH(a)}${neg?"</strong>":""}</td><td class="v">${neg?"<strong>":""}${b}${neg?"</strong>":""}</td></tr>`;
+  const datos=`<table><tr><td width="38%"><strong>Trabajador</strong></td><td>${escH(L.nombre.toUpperCase())}</td></tr><tr><td><strong>Identificación</strong></td><td>${escH(L.tipoDoc||"CC")} ${escH(ccF(L.documento))}</td></tr>
+<tr><td><strong>Cargo</strong></td><td>${escH(String(L.cargo||"").toUpperCase())}</td></tr><tr><td><strong>Fecha de ingreso</strong></td><td>${L.fechaIngreso?fechaCorta(L.fechaIngreso):"—"}</td></tr>
+<tr><td><strong>Período liquidado</strong></td><td>${fechaCorta(L.desde)} al ${fechaCorta(L.hasta)}</td></tr></table>`;
+  const base=`${fila("Salario básico mensual",$(L.salario))}${L.promVar?fila("Promedio mensual de horas extra y comisiones",$(L.promVar)):""}${L.aux?fila("Auxilio de transporte",$(L.aux)):""}${fila("Base de liquidación",$(L.base),true)}${fila("Días trabajados",numF.format(L.dias)+(L.diasNo?` (se descuentan ${L.diasNo} días no laborados)`:""))}`;
+  const firma=(nom,doc,...ls)=>`<td width="50%" style="vertical-align:top"><br><br><br>______________________________<br><strong>${escH(String(nom||"").toUpperCase())}</strong>${doc?`<br>C.C. ${escH(ccF(doc))}`:""}${ls.map(l=>"<br>"+escH(l)).join("")}</td>`;
+  const firmas=`<table class="firmas" width="100%"><tr>${firma(E.firmante||E.representante,E.firmante?"":E.documentoRep,E.cargoFirmante||"Representante legal","EL EMPLEADOR")}${firma(L.nombre,L.documento,"EL TRABAJADOR","Recibí conforme")}</tr></table>`;
+  const ciudad=escH(E.ciudad||"Santa Marta");
+  if(per.tipo==="prima")return `<div class="hoja">${membrete(v)}<h1>Comprobante de pago de prima de servicios</h1>
+<p>${escH(String(v.empresa).toUpperCase())}${v.nit_empresa?`, NIT ${escH(v.nit_empresa)}`:""}, liquida y paga la prima de servicios del ${per.sem===1?"primer":"segundo"} semestre de ${per.anio} al trabajador que se indica, conforme al artículo 306 del Código Sustantivo del Trabajo.</p>
+${datos}<table><tr><th>Concepto</th><th class="v">Valor</th></tr>${base}${fila("Prima de servicios (base × días ÷ 360)",$(L.valor),true)}</table>
+<p>Valor pagado: <strong>${escH(pesosLetras(L.valor))} (${$(L.valor)})</strong>.</p>
+<p>El trabajador declara que recibió a satisfacción el valor de la prima de servicios del período liquidado y que la empresa queda a paz y salvo por este concepto en dicho período.</p>
+<p>Se firma en ${ciudad} el ${fechaLarga(fechaPago)}.</p>${firmas}</div>`;
+  return `<div class="hoja">${membrete(v)}<h1>Liquidación de cesantías e intereses sobre cesantías</h1>
+<p>${escH(String(v.empresa).toUpperCase())}${v.nit_empresa?`, NIT ${escH(v.nit_empresa)}`:""}, liquida las cesantías del año ${per.anio} (artículo 249 del Código Sustantivo del Trabajo) y sus intereses del 12 % anual (Ley 52 de 1975) al trabajador que se indica.</p>
+${datos}<table><tr><th>Concepto</th><th class="v">Valor</th></tr>${base}${fila("Cesantías (base × días ÷ 360)",$(L.cesantias),true)}${fila("Intereses sobre cesantías (cesantías × días × 12 % ÷ 360)",$(L.intereses),true)}</table>
+<p>Las cesantías, por ${escH(pesosLetras(L.cesantias))} (${$(L.cesantias)}), se consignan en el fondo de cesantías ${L.fondo?`<strong>${escH(L.fondo.toUpperCase())}</strong>`:"<mark>[Fondo de cesantías]</mark>"} a más tardar el 14 de febrero de ${+per.anio+1}.</p>
+<p>Los intereses sobre cesantías, por ${escH(pesosLetras(L.intereses))} (${$(L.intereses)}), se pagan directamente al trabajador, quien declara recibirlos a satisfacción.</p>
+<p>Se firma en ${ciudad} el ${fechaLarga(fechaPago)}.</p>${firmas}</div>`;
+}
+const archivoPrest=(L,per)=>window.TES_DRIVE.limpia(per.tipo==="prima"?`Prima de servicios ${nombreCorto(L.nombre)} ${per.sem} semestre ${per.anio}`:`Cesantias e intereses ${nombreCorto(L.nombre)} ${per.anio}`)+".pdf";
+async function hojaPDF(html){
+  await cargarScript("https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js");
+  await cargarScript("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+  const el=h("div",{style:"position:fixed;left:0;top:0;width:720px;background:#fff;color:#111;z-index:-1;pointer-events:none"});el.innerHTML=html;document.body.append(el);
+  try{const c=await window.html2canvas(el,{scale:2,backgroundColor:"#ffffff",width:720,windowWidth:720,logging:false});
+    const pdf=new window.jspdf.jsPDF({unit:"mm",format:"letter",orientation:"portrait"});let w=186,alto=c.height*w/c.width;if(alto>250){w=w*250/alto;alto=250}
+    pdf.addImage(c.toDataURL("image/jpeg",0.92),"JPEG",15+(186-w)/2,14,w,alto);return pdf.output("blob")}
+  finally{el.remove()}
+}
+VIEWS.rh_prestaciones={tipo:"prima",anio:null,sem:null,
+  mount(el){iniciar();const hf=hoy();if(!this.anio){this.anio=+hf.slice(0,4);this.sem=+hf.slice(5,7)<=6?1:2}
+    this.sel=h("div",{class:"filters"});this.box=h("div",{class:"stack"});
+    el.append(h("div",{class:"row between"},h("div",null,h("h2",{id:"rh-pt"},"Primas y cesantías"),h("div",{class:"small muted"},"Se calculan solas con la ficha de cada empleado y sus novedades. Los contratistas por prestación de servicios no tienen prestaciones.")),this.sel),this.box)},
+  refresh(){
+    const b=(txt,on,fn)=>h("button",{"aria-pressed":String(!!on),onclick:()=>{fn();this.refresh()}},txt);
+    const anios=[this.anio-1,this.anio,this.anio+1];
+    this.sel.replaceChildren(...[b("Prima de servicios",this.tipo==="prima",()=>this.tipo="prima"),b("Cesantías e intereses",this.tipo==="cesantias",()=>this.tipo="cesantias"),
+      h("select",{id:"pt-anio","aria-label":"Año",onchange:ev=>{this.anio=+ev.target.value;this.refresh()}},anios.map(a=>h("option",{value:a,selected:a===this.anio?true:null},String(a)))),
+      this.tipo==="prima"?b("Enero a junio",this.sem===1,()=>this.sem=1):null,this.tipo==="prima"?b("Julio a diciembre",this.sem===2,()=>this.sem=2):null].filter(Boolean));
+    const per=periodoPrest(this.tipo,this.anio,this.sem),p=P();$("#rh-pt").textContent=per.nombre;
+    if(cargandoRH())return this.box.replaceChildren(tablaVacia("Cargando…"));
+    const N=prestDe(per),f=N.filas,T=k=>suma(f,k),esP=per.tipo==="prima";
+    if(!f.length)return this.box.replaceChildren(h("div",{class:"card"},tablaVacia("No hay empleados con contrato laboral en este período.")));
+    const fechaPago=h("input",{id:"pt-fecha",type:"date",value:N.doc?.fechaPago||(hoy()<per.limite?hoy():per.limite)});const fp=()=>fechaPago.value||hoy();
+    const ver=L=>{const d=h("div",{class:"papel"});d.innerHTML=formatoPrest(L,per,fp());abrirModal((esP?"Prima de ":"Cesantías de ")+L.nombre,h("div",{class:"stack"},
+      L.detalle?.length?h("div",{class:"status info"},L.detalle.join(" · ")):null,d,
+      h("div",{class:"row"},h("button",{class:"pri",onclick:()=>imprimir(archivoPrest(L,per).replace(/\.pdf$/,""),[formatoPrest(L,per,fp())])},"Imprimir"),
+        h("button",{onclick:ev=>descargar([L],ev.currentTarget)},"Descargar PDF"))),{ancho:820})};
+    const descargar=async(l,btn)=>{const txt=btn.textContent;btn.disabled=true;let ok=0;
+      try{for(const L of l){btn.textContent=`Generando ${ok+1} de ${l.length}…`;await guardarArchivo(archivoPrest(L,per),await hojaPDF(formatoPrest(L,per,fp())));ok++;await new Promise(r=>setTimeout(r,350))}toast(`${ok} ${ok===1?"formato descargado":"formatos descargados, un PDF por empleado"}.`)}
+      catch(e){toast("Se detuvo: "+(e?.message||e))}finally{btn.disabled=false;btn.textContent=txt}};
+    const aExcel=()=>excel(`${per.id}.xlsx`,[[esP?"Prima":"Cesantías",[["Empleado","Documento","Cargo","Fecha de ingreso","Desde","Hasta","Días","Salario","Promedio variable","Auxilio de transporte","Base",...(esP?["Prima"]:["Cesantías","Intereses","Total"]),"Fondo de cesantías","Observaciones"],
+      ...f.map(L=>[L.nombre,L.documento,L.cargo,L.fechaIngreso,L.desde,L.hasta,L.dias,L.salario,L.promVar,L.aux,L.base,...(esP?[L.valor]:[L.cesantias,L.intereses,L.valor]),L.fondo,(L.detalle||[]).join("; ")]),
+      ["TOTAL","","","","","","","","","","",...(esP?[T("valor")]:[T("cesantias"),T("intereses"),T("valor")]),"",""]]]]);
+    const cerrar=async()=>{try{await S.db.doc("rh_prestaciones/"+per.id).set({periodo:per.id,tipo:per.tipo,anio:per.anio,sem:per.sem||null,desde:per.desde,hasta:per.hasta,estado:"cerrada",fechaPago:fp(),filas:f,totales:{valor:T("valor"),cesantias:T("cesantias"),intereses:T("intereses")},parametros:p,cerradaPor:S.uid,cerradaEn:nowISO()});
+      registrarActividad("Cerró "+(esP?"prima":"cesantías"),`${per.nombre} · ${f.length} empleados · ${fmt(T("valor"))}`);toast("Liquidación cerrada.")}catch(e){toast("No se pudo cerrar: "+(e?.message||""))}};
+    const aConciliacion=()=>{const I=h("input",{id:"pt-fpago",type:"date",value:fp()});let c=null;const bt=h("button",{class:"pri",onclick:async()=>{if(!I.value)return;bt.disabled=true;bt.textContent="Enviando…";
+        try{for(const L of f){const det=`${per.nombre}`;
+            if(esP){if(L.valor>0)await crearRegistro("pago",{fecha:I.value,valor:L.valor,tercero:L.nombre,nit:L.documento,concepto:"NÓMINA",detalle:det,movId:null,sinComprobante:true,soporteId:null,origen:"rrhh:"+per.id})}
+            else{if(L.intereses>0)await crearRegistro("pago",{fecha:I.value,valor:L.intereses,tercero:L.nombre,nit:L.documento,concepto:"NÓMINA",detalle:"Intereses sobre cesantías "+per.anio,movId:null,sinComprobante:true,soporteId:null,origen:"rrhh:"+per.id});
+              if(L.cesantias>0)await crearRegistro("pago",{fecha:I.value,valor:L.cesantias,tercero:L.fondo||"Fondo de cesantías",nit:"",concepto:"NÓMINA",detalle:`Cesantías ${per.anio} de ${L.nombre}`,movId:null,sinComprobante:true,soporteId:null,origen:"rrhh:"+per.id})}}
+          await S.db.doc("rh_prestaciones/"+per.id).update({enviada:{fecha:I.value,por:S.uid,en:nowISO()}});c();toast("Pagos registrados en Conciliación.")}catch(e){toast("No se pudo completar el envío. Revisa Conciliación → Pagos antes de reintentar.");bt.disabled=false;bt.textContent="Reintentar"}}},"Registrar pagos");
+      c=abrirModal("Enviar a Conciliación",h("div",{class:"stack"},h("p",{class:"muted",style:"margin:0"},esP?`Se registra un pago por empleado con su prima, con concepto «NÓMINA». Cuando cargues el banco, cada transferencia se cruza sola.`:`Se registran los intereses de cada empleado (se le pagan a él) y sus cesantías (se consignan al fondo), con concepto «NÓMINA».`),campo("Fecha en que se paga",I,true),h("div",{class:"row"},bt)),{ancho:520})};
+    const sinFondo=esP?0:f.filter(L=>!L.fondo).length;
+    const estado=N.cerrada?h("div",{class:"status ok row between"},h("span",null,`Liquidación cerrada por ${nombre(N.doc.cerradaPor)} el ${fmtFH(N.doc.cerradaEn)}.`,N.doc.enviada?` Enviada a Conciliación con fecha ${fmtF(N.doc.enviada.fecha)}.`:""),
+        esAdmin()?h("button",{class:"sm",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Confirmar",async()=>{try{await S.db.doc("rh_prestaciones/"+per.id).update({estado:"borrador"});registrarActividad("Reabrió prestaciones",per.nombre);toast("Liquidación reabierta.")}catch(e){toast("No se pudo reabrir.")}})},"Reabrir"):null)
+      :h("div",{class:"status info"},`Borrador: se recalcula sola con los cambios en empleados y novedades. ${esP?`La prima se paga a más tardar el ${fechaLarga(per.limite)}.`:`Los intereses se pagan al trabajador a más tardar el ${fechaLarga(per.limiteInt)} y las cesantías se consignan al fondo a más tardar el ${fechaLarga(per.limite)}.`} Ciérrala cuando la pagues para que quede fija.`);
+    this.box.replaceChildren(...[estado,sinFondo?h("div",{class:"status warn"},`${sinFondo} ${sinFondo===1?"empleado no tiene":"empleados no tienen"} fondo de cesantías en su ficha. Complétalo en Empleados → Editar ficha → Seguridad social.`):null,
+      h("div",{class:"kpis"},kpi("Empleados",String(f.length),`${fechaCorta(per.desde)} al ${fechaCorta(per.hasta)}`),...(esP?[kpi("Total prima",fmt(T("valor")))]:[kpi("Cesantías",fmt(T("cesantias")),"al fondo"),kpi("Intereses",fmt(T("intereses")),"al trabajador"),kpi("Total",fmt(T("valor")))])),
+      h("div",{class:"card"},h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Empleado"),h("th",{class:"v"},"Días"),h("th",{class:"v"},"Salario"),h("th",{class:"v"},"Promedio extras"),h("th",{class:"v"},"Aux. transporte"),h("th",{class:"v"},"Base"),...(esP?[h("th",{class:"v"},"Prima")]:[h("th",{class:"v"},"Cesantías"),h("th",{class:"v"},"Intereses")]))),
+        h("tbody",null,f.map(L=>h("tr",{class:"click",title:"Ver el formato para firmar",onclick:()=>ver(L)},h("td",null,h("strong",null,L.nombre),h("div",{class:"small muted"},`Desde ${fmtF(L.desde)}${L.detalle?.length?" · "+L.detalle.join(" · "):""}`)),
+          h("td",{class:"v"},String(L.dias)),h("td",{class:"v"},fmt(L.salario)),h("td",{class:"v"},fmt(L.promVar)),h("td",{class:"v"},fmt(L.aux)),h("td",{class:"v"},fmt(L.base)),...(esP?[h("td",{class:"v"},h("strong",null,fmt(L.valor)))]:[h("td",{class:"v"},h("strong",null,fmt(L.cesantias))),h("td",{class:"v"},h("strong",null,fmt(L.intereses)))])))),
+        h("tfoot",null,h("tr",null,h("th",null,"Total"),h("th",null,""),h("th",null,""),h("th",null,""),h("th",null,""),h("th",null,""),...(esP?[h("th",{class:"v"},fmt(T("valor")))]:[h("th",{class:"v"},fmt(T("cesantias"))),h("th",{class:"v"},fmt(T("intereses")))])))))),
+      h("div",{class:"row"},campo("Fecha que sale en los formatos",fechaPago)),
+      h("div",{class:"row"},h("button",{class:"pri",onclick:ev=>descargar(f,ev.currentTarget)},"Descargar formatos (un PDF por empleado)"),
+        h("button",{onclick:()=>imprimir(per.nombre,f.map(L=>formatoPrest(L,per,fp())))},"Imprimir formatos (uno por hoja)"),
+        h("button",{onclick:aExcel},"Descargar en Excel"),
+        N.cerrada?(esAdmin()&&!N.doc.enviada?h("button",{onclick:aConciliacion},"Enviar pagos a Conciliación"):null):h("button",{onclick:ev=>confirmarEnPagina(ev.currentTarget,"Confirmar cierre",cerrar)},"Cerrar liquidación")),
+      h("div",{class:"small muted"},`Base = salario + promedio de horas extra y comisiones registradas en Novedades + auxilio de transporte (${fmt(p.auxTransporte)}, para salarios hasta 2 mínimos). El auxilio no salarial fijo no hace parte de la base. Toca un empleado para ver su formato.`)].filter(Boolean));
   }
 };
 
