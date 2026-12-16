@@ -225,7 +225,7 @@ const user={
 };
 
 /* ---- soportes: carpeta privada de la empresa; las fotos se comprimen para ahorrar espacio ---- */
-const EXT={"image/png":"png","image/jpeg":"jpg","image/webp":"webp","application/pdf":"pdf"};
+const EXT={"image/png":"png","image/jpeg":"jpg","image/webp":"webp","application/pdf":"pdf","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":"xlsx","application/vnd.ms-excel":"xls"};
 function comprimir(blob){return new Promise(ok=>{if(!/^image\//.test(blob.type)||blob.size<500*1024)return ok(blob);
   const u=URL.createObjectURL(blob);const im=new Image();im.onload=()=>{const s=Math.min(1,1800/Math.max(im.width,im.height));const c=document.createElement("canvas");c.width=Math.round(im.width*s);c.height=Math.round(im.height*s);
     const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);c.toBlob(b=>ok(b&&b.size<blob.size?b:blob),"image/jpeg",0.85)};im.onerror=()=>ok(blob);im.src=u})}
@@ -744,47 +744,74 @@ async function liqXlsxBlob(l){
   const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,"Liquidación");
   return new Blob([XLSX.write(wb,{type:"array",bookType:"xlsx"})],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
 }
-/* archivos de cada factura: el PDF con su nombre original y cada liquidación en Excel (con el nombre del archivo que mandó el cliente si fue uno solo) */
+/* carpeta del cliente: el nombre sin «S.A.S.», «SAS», «LTDA» al final, para que «DISTRIMOTOS DE COLOMBIA SAS» y «… S.A.S» caigan en la misma */
+/* el cliente se lleva al nombre del catálogo (Monterrey Motos y MONTERREY → MONTERREY; Masmotos → MAS MOTOS MAS REPUESTOS) */
+const cliCatalogo=c=>{const sinS=s=>s.replace(/s/g,""),p=sinS(pegado(c||""));if(p.length<4)return c;
+  const hit=cat().clientes.flatMap(x=>[x.n,x.alias].filter(Boolean).map(a=>[x.n,sinS(pegado(a.replace(/\*/g,"")))])).filter(([,q])=>q.length>=4&&(p.includes(q)||(p.length>=5&&q.includes(p)))).sort((a,b)=>b[1].length-a[1].length)[0];
+  return hit?hit[0]:c};
+const cliFacDrive=c=>TES_DRIVE.limpia(String(cliCatalogo(c)||"SIN CLIENTE").toUpperCase().replace(/[\s.,-]*\b(S\s*\.?\s*A\s*\.?\s*S|LTDA|S\s*\.?\s*A)\s*\.?\s*$/,"")).trim()||"SIN CLIENTE";
+const descargaApp=async id=>{const u=await window.TES_URL_SOPORTE(id);if(!u)throw new Error("sin enlace");const r=await fetch(u);if(!r.ok)throw new Error("descarga "+r.status);return r.blob()};
+/* archivos de cada factura, en «25. FACTURACIÓN / CLIENTE / número»: el PDF con su nombre original y cada liquidación en Excel
+   (el archivo original que mandó el cliente; si no se guardó, uno armado con los trámites) */
 function planFacDrive(fs){
   const out=[];
-  for(const f of fs){const c=numFacDrive(f.numero),cli=TES_DRIVE.limpia(f.cliente||"");
-    if(f.soporteId){const ext=String(f.soporteId).split(".").pop();out.push({f,c,nombre:TES_DRIVE.limpia(f.soporteNombre||`FEV${c}-${cli}.${ext}`),
-      blob:async()=>{const u=await window.TES_URL_SOPORTE(f.soporteId);if(!u)throw new Error("sin enlace");const r=await fetch(u);if(!r.ok)throw new Error("descarga "+r.status);return r.blob()}})}
+  for(const f of fs){const c=numFacDrive(f.numero),cli=cliFacDrive(f.cliente);
+    if(f.soporteId){const ext=String(f.soporteId).split(".").pop();out.push({f,cli,c,nombre:TES_DRIVE.limpia(f.soporteNombre||`FEV${c}-${f.cliente||""}.${ext}`),app:f.soporteDrive?null:f.soporteId,blob:()=>descargaApp(f.soporteId)})}
     const usados=new Set();
-    for(const l of liqsDeFac(f)){const [a,m,d]=(l.fecha||"").split("-");let n=l.archivos?.length===1&&/\.xlsx?$/i.test(l.archivos[0])?TES_DRIVE.limpia(l.archivos[0]):TES_DRIVE.limpia(`Liquidacion_${l.cliente}_${d}-${m}-${a}.xlsx`);
-      if(usados.has(n))n=n.replace(/(\.\w+)$/,` (${l.id.slice(-4)})$1`);usados.add(n);out.push({f,c,nombre:n,blob:()=>liqXlsxBlob(l)})}}
+    for(const l of liqsDeFac(f)){
+      const ori=(l.originales||[]);
+      if(ori.length){ori.forEach((o,k)=>{let n=TES_DRIVE.limpia(o.nombre);if(usados.has(n))n=n.replace(/(\.\w+)$/,` (${l.id.slice(-4)})$1`);usados.add(n);
+        out.push({f,l,k,cli,c,nombre:n,app:o.drive?null:o.id,blob:()=>o.drive?Promise.reject(new Error("ya se borró de la app")):descargaApp(o.id)})});continue}
+      const [a,m,d]=(l.fecha||"").split("-");let n=l.archivos?.length===1&&/\.xlsx?$/i.test(l.archivos[0])?TES_DRIVE.limpia(l.archivos[0]):TES_DRIVE.limpia(`Liquidacion_${l.cliente}_${d}-${m}-${a}.xlsx`);
+      if(usados.has(n))n=n.replace(/(\.\w+)$/,` (${l.id.slice(-4)})$1`);usados.add(n);out.push({f,cli,c,nombre:n,blob:()=>liqXlsxBlob(l)})}}
   return out;
 }
 /* dentro de la carpeta elegida: si ya es «25. FACTURACIÓN» se usa; si es TRANSIAPP SAS, entra (o crea) «25. FACTURACIÓN» */
 async function raizFacDrive(dir){if(/^\s*25\b|facturaci/i.test(dir.name))return dir;
   for await(const [n,x] of dir.entries())if(x.kind==="directory"&&/^\s*25\s*[.\-_ ]|^\s*facturaci/i.test(norm(n)))return x;
   return dir.getDirectoryHandle("25. FACTURACIÓN",{create:true})}
-async function correrFacDrive(raiz,fs,av){
-  const base=await raizFacDrive(raiz),plan=planFacDrive(fs),cache=new Map();let i=0,sub=0,ya=0,err=0;const malas=new Set();
-  const carpeta=c=>{if(!cache.has(c))cache.set(c,base.getDirectoryHandle(c,{create:true}));return cache.get(c)};
-  const uno=async t=>{try{const d=await carpeta(t.c);if(await TES_DRIVE.existe(d,t.nombre)){ya++;return}await TES_DRIVE.escribir(d,t.nombre,await t.blob());sub++}
+/* facturas que ya están en Drive y llevan más de un mes cargadas: sus archivos se borran de la app (en Drive se quedan siempre) */
+const DIAS_FAC_APP=30;
+const facPorBorrarApp=()=>FAC.facs.filter(f=>!f.anulada&&f.enDrive&&f.enDrive===firmaDrive(f)&&String(f.createdAt||f.fecha||"").slice(0,10)<=addDias(hoy(),-DIAS_FAC_APP)&&
+  ((f.soporteId&&!f.soporteDrive)||liqsDeFac(f).some(l=>(l.originales||[]).some(o=>!o.drive))));
+async function correrFacDrive(raiz,fs,av,{liberar}={}){
+  const base=await raizFacDrive(raiz),plan=planFacDrive(fs),cache=new Map();let i=0,sub=0,ya=0,err=0,lib=0;const malas=new Set(),borrar=[];
+  const carpeta=t=>{const k=TES_DRIVE.clave(t.cli)+"/"+t.c;
+    if(!cache.has(k))cache.set(k,(async()=>{const dc=await TES_DRIVE.sub(base,t.cli);return {d:await dc.getDirectoryHandle(t.c,{create:true}),camino:`${base.name} / ${dc.name} / ${t.c}`}})());return cache.get(k)};
+  const tam=async(d,n)=>{try{return (await (await d.getFileHandle(n)).getFile()).size}catch(e){return -1}};
+  const uno=async t=>{try{const {d,camino}=await carpeta(t);let n=await tam(d,t.nombre);
+      if(n<0){await TES_DRIVE.escribir(d,t.nombre,await t.blob());sub++;n=await tam(d,t.nombre)}else ya++;
+      if(liberar&&t.app){if(!(n>0))throw new Error("no quedó en Drive");borrar.push({t,ruta:`${camino} / ${t.nombre}`})}}
     catch(e){err++;malas.add(t.f.id);console.warn("drive fac",t.nombre,e)}av?.(`Subiendo… ${sub+ya+err} de ${plan.length}`)};
   await Promise.all(Array.from({length:3},async()=>{while(i<plan.length)await uno(plan[i++])}));
   /* marca en la factura lo que ya quedó en Drive, para no volver a contarla como pendiente */
-  if(esAdmin())for(const f of fs)if(!malas.has(f.id)){try{const fi=firmaDrive(f);await S.db.doc("conc_config/"+f.id).update({enDrive:fi});f.enDrive=fi}catch(e){}}
-  return {errores:err,texto:`«${base.name}»: ${new Set(fs.map(f=>numFacDrive(f.numero))).size} facturas, ${sub} archivos subidos${ya?`, ${ya} ya estaban`:""}${err?`, ${err} no se pudieron subir (vuelve a intentarlo)`:""}.`};
+  if(esAdmin())for(const f of fs)if(!malas.has(f.id)){try{const fi=firmaDrive(f),ruta=`${base.name} / ${cliFacDrive(f.cliente)} / ${numFacDrive(f.numero)}`;if(f.enDrive!==fi||f.driveRuta!==ruta){await S.db.doc("conc_config/"+f.id).update({enDrive:fi,driveRuta:ruta});f.enDrive=fi;f.driveRuta=ruta}}catch(e){}}
+  /* un mes después: se borra de la app lo que ya está en Drive y queda anotado dónde está */
+  if(liberar&&esAdmin())for(const {t,ruta} of borrar){if(malas.has(t.f.id))continue;
+    try{if(t.l){const L=LIQ.ls.find(x=>x.id===t.l.id)||t.l,ori=(L.originales||[]).map((o,k)=>k===t.k?{...o,drive:ruta}:o);await S.db.doc("conc_config/"+L.id).update({originales:ori});L.originales=ori}
+      else{await S.db.doc("conc_config/"+t.f.id).update({soporteDrive:ruta,soporteDriveEn:nowISO()});t.f.soporteDrive=ruta}
+      await window.TES_BORRAR_SOPORTES([t.app]);lib++}catch(e){err++;console.warn("borrar fac",t.nombre,e)}}
+  if(lib)registrarActividad("Pasó facturas a Drive",`${lib} archivos de facturas y liquidaciones borrados de la app (quedan en Drive)`);
+  return {errores:err,liberados:lib,texto:`«${base.name}»: ${new Set(fs.map(f=>numFacDrive(f.numero))).size} facturas, ${sub} archivos subidos${ya?`, ${ya} ya estaban`:""}${lib?`, ${lib} borrados de la app`:""}${err?`, ${err} no se pudieron subir (vuelve a intentarlo)`:""}.`};
 }
-function subirFacturasDrive(fs){
+function subirFacturasDrive(fs,{liberar}={}){
   fs=fs||facPorSubirDrive();if(!fs.length)return toast("Todas las facturas ya están en Drive.");
-  TES_DRIVE.dialogo({clave:"facturacion",titulo:"Subir facturación a Drive",etiqueta:`Subir ${fs.length} ${fs.length===1?"factura":"facturas"}`,
-    texto:`Cada factura queda en «25. FACTURACIÓN» en una carpeta con su número (por ejemplo «1900»), con el PDF de la factura y el Excel de su liquidación si tiene. Lo que ya esté en Drive no se repite. Después de esta vez, las facturas nuevas se suben solas.`,
+  TES_DRIVE.dialogo({clave:"facturacion",titulo:liberar?"Borrar de la app las facturas que ya están en Drive":"Subir facturación a Drive",etiqueta:liberar?`Revisar y borrar ${fs.length} ${fs.length===1?"factura":"facturas"}`:`Subir ${fs.length} ${fs.length===1?"factura":"facturas"}`,
+    texto:liberar?`Estas facturas llevan más de un mes cargadas. Se revisa que el PDF y el Excel de la liquidación estén en Drive y se borran de la app; en Drive se quedan siempre, y en la app queda escrito en qué carpeta están.`
+      :`Cada factura queda en «25. FACTURACIÓN», en la carpeta del cliente y dentro una carpeta con el número de la factura (por ejemplo «DISTRIMOTOS DE COLOMBIA / 1994»), con el PDF de la factura y el Excel de su liquidación. Lo que ya esté en Drive no se repite. Después de esta vez, las facturas nuevas se suben solas.`,
     ayudaCarpeta:"en Google Drive G: → TRANSIAPP SAS elige «25. FACTURACIÓN» (o la carpeta TRANSIAPP SAS); presiona «Seleccionar carpeta» y luego «Permitir» (si sale, elige «Permitir siempre»).",
-    correr:(raiz,av)=>correrFacDrive(raiz,fs,av)});
+    correr:(raiz,av)=>correrFacDrive(raiz,fs,av,{liberar})});
 }
-/* subida automática y silenciosa: solo si el permiso de la carpeta sigue dado; si no, quedan pendientes en la pestaña Facturas */
+/* subida automática y silenciosa: solo si el permiso de la carpeta sigue dado; si no, quedan pendientes en la pestaña Facturas.
+   De paso borra de la app lo que ya cumplió un mes en Drive. */
 async function autoFacDrive(ids){
-  try{if(!esAdmin()||!TES_DRIVE.soportado())return;const d=await idbDriveGet("facturacion");if(!d||await d.queryPermission({mode:"readwrite"})!=="granted")return;
+  try{if(!esAdmin()||!TES_DRIVE.soportado()||!LIQ.ok||!FAC.ok.f)return;const d=await idbDriveGet("facturacion");if(!d||await d.queryPermission({mode:"readwrite"})!=="granted")return;
     await new Promise(r=>setTimeout(r,1500));/* deja llegar los cambios de la base */
-    const fs=facPorSubirDrive().filter(f=>!ids||ids.includes(f.id));if(!fs.length)return;
-    const r=await correrFacDrive(d,fs);toast(r.errores?"Drive: "+r.texto:`${fs.length===1?"Factura "+fs[0].numero+" subida":fs.length+" facturas subidas"} a Drive (25. FACTURACIÓN).`);
+    const fs=facPorSubirDrive().filter(f=>!ids||ids.includes(f.id));
+    if(fs.length){const r=await correrFacDrive(d,fs);toast(r.errores?"Drive: "+r.texto:`${fs.length===1?"Factura "+fs[0].numero+" subida":fs.length+" facturas subidas"} a Drive (25. FACTURACIÓN).`)}
+    if(!ids){const vj=facPorBorrarApp();if(vj.length){const r=await correrFacDrive(d,vj,null,{liberar:true});if(r.liberados)toast(`${r.liberados} archivos de facturas de hace más de un mes se borraron de la app; quedan en Drive.`)}}
     if(S.tab==="facturas")refrescar()}catch(e){console.warn("auto drive",e)}
-}
-async function pdfAImagen(file){
+}async function pdfAImagen(file){
   const base="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
   await cargarScript(base+"pdf.worker.min.js"); await cargarScript(base+"pdf.min.js");
   const lib=window.pdfjsLib; lib.GlobalWorkerOptions.workerSrc=base+"pdf.worker.min.js";
@@ -1630,7 +1657,7 @@ function verFacturaFac(id){
 VIEWS.facturas={busca:"",
   mount(el){
     asegurarFacturas();cargarIngresosFac();asegurarLiq();
-    const puede=esAdmin();this.lote=[];
+    const puede=esAdmin();this.lote=[];if(puede&&!S.facLimpia){S.facLimpia=true;setTimeout(()=>autoFacDrive(),5000)}
     const fileIn=h("input",{type:"file",id:"f-files",multiple:true,accept:"application/pdf,image/png,image/jpeg,image/webp",onchange:()=>{this.agregar([...fileIn.files]);fileIn.value=""}});
     this.loteBox=h("div",{class:"stack"});this.msg=h("div",{class:"status",hidden:true});
     this.btnGuardar=h("button",{class:"pri",onclick:()=>this.guardarTodo()},"Guardar facturas");
@@ -1677,7 +1704,9 @@ VIEWS.facturas={busca:"",
     const q=norm(this.busca);if(q)gs=gs.filter(g=>norm(g.cliente+" "+g.nit+" "+g.fs.map(x=>x.f.numero).join(" ")).includes(q));
     const tot=k=>gs.reduce((s,g)=>s+g[k],0),venc=gs.flatMap(g=>g.fs).filter(x=>x.saldo>0.009&&x.f.vence&&x.f.vence<hoy());
     const pd=esAdmin()&&LIQ.ok?facPorSubirDrive():[];
-    this.driveBox.replaceChildren(pd.length?h("div",{class:"status info row between"},h("span",null,`${pd.length} ${pd.length===1?"factura falta":"facturas faltan"} por subir a Drive (25. FACTURACIÓN).`),h("button",{class:"sm pri",onclick:()=>subirFacturasDrive(pd)},"Subir a Drive")):"");
+    const vj=esAdmin()&&LIQ.ok?facPorBorrarApp():[];
+    this.driveBox.replaceChildren(pd.length?h("div",{class:"status info row between"},h("span",null,`${pd.length} ${pd.length===1?"factura falta":"facturas faltan"} por subir a Drive (25. FACTURACIÓN).`),h("button",{class:"sm pri",onclick:()=>subirFacturasDrive(pd)},"Subir a Drive")):"",
+      vj.length?h("div",{class:"status info row between"},h("span",null,`${vj.length} ${vj.length===1?"factura lleva":"facturas llevan"} más de un mes en Drive: su PDF y su liquidación se pueden borrar de la app (en Drive se quedan).`),h("button",{class:"sm pri",onclick:()=>subirFacturasDrive(vj,{liberar:true})},"Borrar de la app")):"");
     this.resumen.replaceChildren(gs.length?h("div",{class:"row",style:"gap:22px;margin-bottom:12px"},kpiFac("Facturado",tot("total")),kpiFac("Abonado",tot("abonado")),kpiFac("Saldo por cobrar",tot("saldo")),
       venc.length?kpiFac(`Vencido (${venc.length} ${venc.length===1?"factura":"facturas"})`,venc.reduce((s,x)=>s+x.saldo,0)):null):"");
     this.lista.replaceChildren(gs.length?h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Cliente"),h("th",null,"Facturas"),h("th",{class:"v"},"Facturado"),h("th",{class:"v"},"Abonado"),h("th",{class:"v"},"Saldo"),h("th",null,""))),
@@ -1700,21 +1729,21 @@ function asegurarLiq(){
 const fechaXls=v=>{if(v==null||v==="")return "";if(typeof v==="number"&&v>20000&&v<80000)return new Date(Math.round((v-25569)*86400000)).toISOString().slice(0,10);return parseFecha(String(v))||""};
 const numXls=v=>typeof v==="number"?v:(parseMonto(String(v??""))||0);
 const r2=v=>Math.round((Number(v)||0)*100)/100;
-const esTitulosLiq=r=>{const H=(r||[]).map(x=>norm(String(x??"")).trim());return H.includes("placa")&&H.some(x=>/valor|ho?n?o?rario|total|gestion/.test(x))};
+const esTitulosLiq=r=>{const H=(r||[]).map(x=>norm(String(x??"")).trim());return H.includes("placa")&&H.some(x=>/valor|ho?n?o?ri?ario|total|gestion/.test(x))};
 /* un bloque de trámites desde la fila de títulos hi. La columna del total se toma por su nombre; si no hay, la última columna de valores que es la suma de las demás
    (en algunos archivos la última columna dice «Honorarios» pero es el total). */
 function bloqueLiq(A,hi){
   const H=(A[hi]||[]).map(x=>norm(String(x??"")).replace(/\s+/g," ").trim());
   const col=re=>H.findIndex(x=>re.test(x));
   const ci={id:col(/^id/),placa:col(/^placa$/),fecha:[col(/fecha (de )?creaci/),col(/fecha (de )?ejecuci/),col(/^fecha/)].find(i=>i>=0)??-1,punto:col(/punto de venta|^punto/),zona:col(/^zona/),nombre:col(/nombre|propietario|^cliente$/),tramite:col(/tipo de tramite|^tramite/)};
-  const din=H.map((x,i)=>i).filter(i=>H[i]&&/valor|ho?n?o?rario|^h\.|^h |cupl|impuesto|soat|total|pagos adicionales|gestion|multa/.test(H[i])&&!/fecha|factura|cedula|cilindraje|tipo de/.test(H[i]));
+  const din=H.map((x,i)=>i).filter(i=>H[i]&&/valor|ho?n?o?ri?ario|^h\.|^h |cupl|impuesto|soat|total|pagos adicionales|gestion|multa/.test(H[i])&&!/fecha|factura|cedula|cilindraje|tipo de/.test(H[i]));
   const sub=din.filter(i=>/total ingresos a terceros|subtotal/.test(H[i]));
   let tot=din.find(i=>/^total( liquidacion| general)?$/.test(H[i]));
   const filas=[];let k=hi+1;
   for(;k<A.length;k++){const r=A[k]||[];if(/^total/i.test(String(r[0]??"").trim()))break;
     const placa=ci.placa>=0?String(r[ci.placa]??"").trim():"",id=ci.id>=0?String(r[ci.id]??"").trim():"";if(!placa&&!id)break;filas.push(r)}
   if(tot==null&&filas.length){const c=[...din].reverse().find(i=>{const ot=din.filter(j=>j!==i&&!sub.includes(j));return ot.length&&filas.every(r=>Math.abs(numXls(r[i])-ot.reduce((s,j)=>s+numXls(r[j]),0))<1)});if(c!=null)tot=c}
-  const otros=din.filter(i=>i!==tot&&!sub.includes(i)),hon=otros.filter(i=>/ho?n?o?rario|^h\.|^h |gestion/.test(H[i]));
+  const otros=din.filter(i=>i!==tot&&!sub.includes(i)),hon=otros.filter(i=>/ho?n?o?ri?ario|^h\.|^h |gestion/.test(H[i]));
   const txt=(r,i)=>i>=0?String(r[i]??"").trim():"";
   const det=filas.map(r=>({id:txt(r,ci.id),placa:txt(r,ci.placa).toUpperCase(),fecha:ci.fecha>=0?fechaXls(r[ci.fecha]):"",punto:txt(r,ci.punto),zona:txt(r,ci.zona),nombre:txt(r,ci.nombre),tramite:txt(r,ci.tramite),
     total:r2(tot!=null?numXls(r[tot]):otros.reduce((s,j)=>s+numXls(r[j]),0)),hon:r2(hon.reduce((s,j)=>s+numXls(r[j]),0))}));
@@ -1756,7 +1785,7 @@ async function leerLiquidaciones(files){
           i=b.fin}}
       continue}
     /* liquidación suelta del cliente */
-    for(const hj of hojas)for(let i=0;i<hj.A.length;i++){if(!esTitulosLiq(hj.A[i]))continue;const b=bloqueLiq(hj.A,i);if(b.det.length)out.push({cliente:clienteDeArchivo(file.name),fecha:fechaDeArchivo(file.name),archivos:[file.name],det:b.det,pie:b.pie,origen:file.name});i=b.fin}
+    for(const hj of hojas)for(let i=0;i<hj.A.length;i++){if(!esTitulosLiq(hj.A[i]))continue;const b=bloqueLiq(hj.A,i);if(b.det.length)out.push({cliente:clienteDeArchivo(file.name),fecha:fechaDeArchivo(file.name),archivos:[file.name],files:[file],det:b.det,pie:b.pie,origen:file.name});i=b.fin}
   }
   /* las liquidaciones sueltas toman el nombre del cliente tal como viene en el informe de esta misma carga */
   const delInforme=uniq(out.filter(l=>l.origen.includes(" · ")).map(l=>l.cliente));
@@ -1766,7 +1795,7 @@ async function leerLiquidaciones(files){
   for(const l of out){const f=firma(l);if(vistos.has(f)){l.repetido=true;continue}vistos.add(f);
     const o=uno.find(x=>!x.informe&&!l.origen.includes(" · ")&&!x.origen.includes(" · ")&&x.fecha&&x.fecha===l.fecha&&pegado(x.cliente)===pegado(l.cliente));
     if(o){for(const d of l.det){const e=o.det.find(x=>(d.id&&x.id===d.id)||(!d.id&&x.placa===d.placa));if(e){e.total=r2(e.total+d.total);e.hon=r2(e.hon+d.hon)}else o.det.push({...d})}
-      o.archivos=uniq([...o.archivos,...l.archivos]);o.origen+=" + "+l.origen;o.pie=null;continue}
+      o.archivos=uniq([...o.archivos,...l.archivos]);o.files=[...(o.files||[]),...(l.files||[]).filter(x=>!(o.files||[]).some(y=>y.name===x.name))];o.origen+=" + "+l.origen;o.pie=null;continue}
     uno.push({...l,det:l.det.map(d=>({...d}))})}
   return {liqs:uno,repetidos:out.filter(l=>l.repetido).length};
 }
@@ -1853,7 +1882,8 @@ function verLiquidacion(id){
   cerrar=abrirModal(`${l.cliente} · liquidación del ${fmtF(l.fecha)}`,h("div",{class:"stack"},
     l.anulada?h("div",{class:"status warn"},"Esta liquidación está anulada."):null,
     h("div",{class:"row",style:"gap:18px"},kpiFac("Ingresos a terceros",l.terceros),kpiFac("Honorarios",l.honorarios),kpiFac("Total",l.total),h("div",null,h("div",{class:"small muted"},"Trámites"),h("strong",{style:"font-size:18px"},String(l.tramites)))),
-    h("div",{class:"small muted"},[l.zona,l.puntos].filter(Boolean).join(" · "),l.archivos?.length?h("div",null,"Archivo: "+l.archivos.join(" + ")):null),
+    h("div",{class:"small muted"},[l.zona,l.puntos].filter(Boolean).join(" · "),l.archivos?.length&&!(l.originales||[]).length?h("div",null,"Archivo: "+l.archivos.join(" + ")):null,
+      (l.originales||[]).map(o=>h("div",null,"Excel original: ",o.drive?h("span",null,o.nombre," · guardado en Google Drive: ",h("strong",null,o.drive)):(()=>{const a=h("a",{target:"_blank",rel:"noopener",download:o.nombre},o.nombre);window.TES_URL_SOPORTE(o.id).then(u=>{if(u)a.href=u});return a})()))),
     l.totalArchivo&&Math.abs(l.totalArchivo-l.total)>=1?h("div",{class:"status warn"},`El total escrito en el archivo era ${fmt(l.totalArchivo)}; la suma de los trámites da ${fmt(l.total)}. Revisa con el cliente.`):null,
     dobles.length?h("div",{class:"status warn row between"},h("span",null,`${dobles.length} ${dobles.length===1?"trámite ya aparece":"trámites ya aparecen"} en otra liquidación de ${l.cliente}: `,dobles.map(x=>`${x.d.placa} (${fmtF(x.l.fecha)})`).join(", "),". Puede ser un cobro doble."),
       h("button",{class:"sm",onclick:()=>{cerrar();verDobles(dobles,`${l.cliente} · liquidación del ${fmtF(l.fecha)}: ya cobrados`)}},"Ver en cuál")):null,
@@ -1901,8 +1931,10 @@ VIEWS.liquidaciones={
     const L=this.prev.filter(l=>l.incluir);if(L.some(l=>!l.fecha||!l.cliente)){this.msgG.textContent="Completa el cliente y la fecha de las marcadas.";return}
     this.btnG.disabled=true;let ok=0,fallos=0;
     for(const l of L){this.btnG.textContent=`Guardando ${ok+fallos+1} de ${L.length}…`;const s=resumenLiq(l.det),at=nowISO();
+      /* el Excel original del cliente se guarda para subirlo a Drive con la factura; un mes después se borra de la app */
+      const originales=[];for(const fl of (l.files||[])){try{const tp=/\.xls$/i.test(fl.name)?"application/vnd.ms-excel":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";const up=await S.assets.upload(fl,{type:tp});originales.push({id:up.id,nombre:fl.name,tam:fl.size})}catch(e){console.warn("original liq",fl.name,e)}}
       try{await S.db.doc("conc_config/liq_"+rid()).set({tipo:"liquidacion",cliente:l.cliente,fecha:l.fecha,mes:l.fecha.slice(0,7),tipoLiq:l.tipoLiq||"",zona:l.zonaR||s.zona,puntos:l.puntosR||s.puntos,desde:s.desde,hasta:s.hasta,
-          tramites:s.tramites,terceros:s.terceros,honorarios:s.honorarios,total:s.total,totalArchivo:l.pie||null,archivos:l.archivos||[],detalle:l.det,facturaId:"",facturaNumero:"",anulada:false,
+          tramites:s.tramites,terceros:s.terceros,honorarios:s.honorarios,total:s.total,totalArchivo:l.pie||null,archivos:l.archivos||[],originales,detalle:l.det,facturaId:"",facturaNumero:"",anulada:false,
           createdBy:S.uid,createdAt:at,updatedBy:S.uid,updatedAt:at,historial:[{at,by:S.uid,accion:"Cargada"}]});ok++}
       catch(e){fallos++;console.warn(e)}}
     registrarActividad("Cargó liquidaciones",`${ok} liquidaciones`);
