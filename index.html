@@ -533,6 +533,7 @@ const TABS=[
   {id:"ingresos",mod:"conc",label:"Ingresos",roles:["admin","ingresos"]},
   {id:"liquidaciones",mod:"conc",label:"Liquidaciones",roles:["admin","ingresos","consulta"]},
   {id:"facturas",mod:"conc",label:"Facturas",roles:["admin","ingresos","consulta"]},
+  {id:"porfacturar",mod:"conc",label:"Por facturar",roles:["admin","ingresos","consulta"]},
   {id:"banco",mod:"conc",label:"Banco",roles:["admin","banco"]},
   {id:"pendientes",mod:"conc",label:"Pendientes",roles:["admin","pagos"]},
   {id:"reportes",mod:"inf",label:"Informes",roles:["admin","banco","consulta"]},
@@ -1893,6 +1894,106 @@ function verLiquidacion(id){
       h("tbody",null,(l.detalle||[]).map(d=>h("tr",{class:dobles.some(x=>x.d===d)?"sel":null},h("td",null,d.id),h("td",null,fmtF(d.fecha)),h("td",null,d.placa),h("td",{class:"small"},d.nombre),h("td",{class:"small"},d.tramite),h("td",{class:"small"},d.punto),h("td",{class:"v"},fmt(d.hon)),h("td",{class:"v"},fmt(d.total))))))),
     edita?h("div",{class:"row"},h("span",{style:"flex:1"}),h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, anular",anular)},"Anular liquidación")):null),{ancho:1100});
 }
+/* ---- Por facturar: ingresos de personas (inscripciones RUNT, traspasos, duplicados…) que hay que facturar uno a uno.
+   Las liquidaciones de clientes (MATRICULAS) no entran: esas se facturan desde Liquidaciones. La auxiliar marca «Facturado»
+   con el número de la factura; queda en el ingreso (facturado:{numero,fecha,by,at}) para el seguimiento. ---- */
+const PF_BASE=["INSCRIPCIONES RUNT","INSCRIPCIÓN RUNT Y PRENDA","DUPLICADO","CAMBIO COLOR","MATRICULA PARTICULAR","TRASPASO","CERTIFICADO DE LIBERTAD Y TRADICIÓN","SOAT","REVOCATORIA"];
+const PF={ls:[],ok:false,cfg:null,sub:false};
+const soloDig=s=>String(s||"").replace(/\D/g,""),sum=(a,k)=>a.reduce((s,x)=>s+Math.abs(Number(x[k])||0),0);
+const pfConceptos=()=>PF.cfg?.conceptos?.length?PF.cfg.conceptos:PF_BASE;
+const esPlaca=s=>/^\s*([A-Z]{3}\s?\d{2}[A-Z0-9]|\d{3}\s?[A-Z]{3})\s*$/i.test(String(s||""));
+/* nombre y cédula para facturar: lo que escribió la auxiliar; si no, el tercero del ingreso cuando es un nombre (no una placa ni PENDIENTE) */
+const pfNombre=i=>i.facNombre||(i.tercero&&!esPlaca(i.tercero)&&!/pendiente|^prenda\b|^matricula\b/i.test(i.tercero)&&!/\d{3}/.test(i.tercero)?i.tercero:"");
+const pfCedula=i=>i.facCedula||i.nit||"";
+const pfPlaca=i=>[esPlaca(i.tercero)||/\d{3}/.test(i.tercero||"")?i.tercero:"",String(i.detalle||"").startsWith("Drive:")?"":String(i.detalle||"").replace(/-?\b\d{12,}\b-?/g," ").trim()].filter(Boolean).join(" · ");
+function asegurarPF(){if(PF.sub)return;PF.sub=true;
+  S.db.collection("conc_config").where("tipo","==","cfg_porfacturar").onSnapshot(s=>{PF.cfg=s.docs[0]?{id:s.docs[0].id,...s.docs[0].data()}:null;if(S.tab==="porfacturar")refrescar()},()=>{});
+  S.db.collection("ingresos").onSnapshot(s=>{PF.ls=s.docs.map(d=>({id:d.id,...d.data()}));PF.ok=true;if(S.tab==="porfacturar")refrescar()},e=>{console.warn("por facturar",e);PF.sub=false})}
+const pfLista=()=>{const C=new Set(pfConceptos().map(norm));return PF.ls.filter(i=>!i.anulado&&C.has(norm(i.descripcion||"")))};
+function pfMarcar(items,{numero,fecha,quitar}={}){const at=nowISO();
+  return Promise.all(items.map(i=>{const facturado=quitar?null:{numero:numero||"",fecha:fecha||hoy(),by:S.uid,at};
+    return S.db.doc("ingresos/"+i.id).update({facturado,updatedBy:S.uid,updatedAt:at,historial:[...(i.historial||[]),{at,by:S.uid,accion:quitar?"Quitó «facturado»":"Facturado"+(numero?" · factura "+numero:"")}]})}))}
+function verPorFacturar(i){
+  const edita=["admin","ingresos"].includes(miRol())&&!i.anulado;let cerrar=null;const f=i.facturado;
+  const I={nom:h("input",{value:pfNombre(i),placeholder:"Nombre completo"}),ced:h("input",{value:pfCedula(i),placeholder:"Cédula",inputmode:"numeric"}),
+    num:h("input",{value:f?.numero||"",placeholder:"Ej. FEV-2001"}),fe:h("input",{type:"date",value:f?.fecha||hoy()})};
+  const msg=h("div",{class:"status bad",hidden:true});
+  const guardar=async marcar=>{const at=nowISO(),nom=I.nom.value.trim().toUpperCase(),ced=soloDig(I.ced.value);
+    const d={facNombre:nom||null,facCedula:ced||null,updatedBy:S.uid,updatedAt:at};
+    if(marcar===true)d.facturado={numero:I.num.value.trim(),fecha:I.fe.value||hoy(),by:S.uid,at};if(marcar===false)d.facturado=null;
+    if(marcar===true&&(!nom||!ced)){msg.hidden=false;msg.textContent="Para marcarla facturada escribe el nombre completo y la cédula.";return}
+    try{await S.db.doc("ingresos/"+i.id).update({...d,historial:[...(i.historial||[]),{at,by:S.uid,accion:marcar===true?"Facturado"+(d.facturado.numero?" · factura "+d.facturado.numero:""):marcar===false?"Quitó «facturado»":"Datos para facturar"}]});
+      if(marcar!=null)registrarActividad(marcar?"Marcó facturado":"Quitó facturado",`${nom} · ${i.descripcion} · ${fmt(i.valor)}`+(marcar&&d.facturado.numero?` · ${d.facturado.numero}`:""),{ref:i.id});
+      toast(marcar===true?"Marcado como facturado.":marcar===false?"Vuelve a pendiente.":"Guardado.");cerrar()}catch(e){msg.hidden=false;msg.textContent="No se pudo guardar."}};
+  cerrar=abrirModal(`${i.descripcion} · ${fmtF(i.fecha)} · ${fmt(i.valor)}`,h("div",{class:"stack"},
+    f?h("div",{class:"status ok"},`Facturado${f.numero?" con la factura "+f.numero:""} el ${fmtF(f.fecha)} por ${nombre(f.by)}.`):h("div",{class:"status warn"},"Pendiente por facturar."),
+    h("div",{class:"cols3"},h("label",{class:"f"},"Nombre completo",I.nom),h("label",{class:"f"},"Cédula",I.ced),h("div",{class:"small muted"},pfPlaca(i)?"Placa / detalle: "+pfPlaca(i):"")),
+    edita?h("div",{class:"cols3"},h("label",{class:"f"},"Número de factura",I.num),h("label",{class:"f"},"Fecha de la factura",I.fe)):null,
+    String(i.detalle||"").startsWith("Drive:")?h("div",{class:"small muted"},"Cédula y soporte en Google Drive: ",i.detalle.slice(6).trim()):null,
+    i.soporteId?vistaSoporte(i):null,msg,
+    edita?h("div",{class:"row"},f?h("button",{class:"pri",onclick:()=>guardar(true)},"Guardar"):h("button",{class:"pri",onclick:()=>guardar(true)},"Marcar facturado"),
+      h("button",{type:"button",onclick:()=>guardar(null)},"Solo guardar nombre y cédula"),h("span",{style:"flex:1"}),
+      f?h("button",{class:"danger",onclick:ev=>confirmarEnPagina(ev.currentTarget,"Sí, volver a pendiente",()=>guardar(false))},"Quitar «facturado»"):null):null),{ancho:760});
+}
+function pfConceptosEditar(){
+  const todos=uniq([...cat().ingresos,...pfConceptos()]),sel=new Set(pfConceptos());let cerrar=null;
+  const caja=h("div",{class:"stack",style:"gap:6px"},todos.map(c=>h("label",{class:"row",style:"gap:8px"},h("input",{type:"checkbox",checked:sel.has(c)?true:null,onchange:e=>e.target.checked?sel.add(c):sel.delete(c)}),c)));
+  const guardar=async()=>{const conceptos=todos.filter(c=>sel.has(c));if(!conceptos.length)return toast("Elige al menos uno.");
+    try{await S.db.doc("conc_config/"+(PF.cfg?.id||"cfg_porfacturar")).set({tipo:"cfg_porfacturar",conceptos,updatedBy:S.uid,updatedAt:nowISO()});toast("Guardado.");cerrar()}catch(e){toast("No se pudo guardar.")}};
+  cerrar=abrirModal("Qué ingresos se facturan aquí",h("div",{class:"stack"},h("p",{class:"small muted",style:"margin:0"},"Marca los conceptos de ingreso que se facturan uno a uno a la persona. MATRICULAS (clientes con liquidación) se factura desde Liquidaciones."),caja,h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar"))),{ancho:520});
+}
+VIEWS.porfacturar={estado:"pend",concepto:"",desde:"",hasta:"",busca:"",sel:new Set(),
+  mount(el){asegurarPF();this.sel=new Set();
+    const edita=["admin","ingresos"].includes(miRol());
+    this.kpis=h("div");this.box=h("div");this.barra=h("div",{class:"row",hidden:true});
+    const est=h("select",{onchange:e=>{this.estado=e.target.value;this.sel.clear();this.refresh()}},[["pend","Pendientes por facturar"],["fact","Facturados"],["todos","Todos"]].map(([v,t])=>h("option",{value:v,selected:this.estado===v?true:null},t)));
+    this.conSel=h("select",{onchange:e=>{this.concepto=e.target.value;this.refresh()}});
+    const de=h("input",{type:"date",value:this.desde,title:"Desde",onchange:e=>{this.desde=e.target.value;this.refresh()}}),ha=h("input",{type:"date",value:this.hasta,title:"Hasta",onchange:e=>{this.hasta=e.target.value;this.refresh()}});
+    const bu=h("input",{type:"search",placeholder:"Buscar nombre, cédula o placa",value:this.busca,oninput:e=>{this.busca=e.target.value;this.refresh()}});
+    el.append(h("div",{class:"card stack"},h("div",{class:"row between"},h("h2",null,"Por facturar"),h("div",{class:"row",style:"gap:6px"},
+        esAdmin()?h("button",{type:"button",class:"sm",onclick:pfConceptosEditar},"Conceptos"):null,h("button",{type:"button",class:"sm pri",onclick:()=>this.descargar()},"Descargar en Excel"))),
+      h("p",{class:"small muted",style:"margin:0"},"Ingresos de personas que se facturan uno a uno: inscripciones RUNT, traspasos, duplicados y demás trámites. Las liquidaciones de clientes no salen aquí. Toca una fila para completar nombre y cédula o marcarla facturada."),
+      h("div",{class:"row",style:"gap:8px;flex-wrap:wrap"},est,this.conSel,h("span",{class:"small muted"},"Desde"),de,h("span",{class:"small muted"},"hasta"),ha,bu),
+      this.kpis,edita?this.barra:null,this.box));
+  },
+  filtrados(){let l=pfLista();
+    if(this.concepto)l=l.filter(i=>i.descripcion===this.concepto);if(this.desde)l=l.filter(i=>i.fecha>=this.desde);if(this.hasta)l=l.filter(i=>i.fecha<=this.hasta);
+    const q=norm(this.busca);if(q)l=l.filter(i=>norm([pfNombre(i),pfCedula(i),i.tercero,i.detalle,i.facturado?.numero].join(" ")).includes(q));
+    return l.sort((a,b)=>a.fecha.localeCompare(b.fecha)||(a.valor-b.valor))},
+  refresh(){
+    if(!PF.ok){this.box.replaceChildren(tablaVacia("Cargando…"));return}
+    const cs=uniq(pfLista().map(i=>i.descripcion)).sort();this.conSel.replaceChildren(h("option",{value:""},"Todos los trámites"),...cs.map(c=>h("option",{value:c,selected:this.concepto===c?true:null},c)));
+    const base=this.filtrados(),pend=base.filter(i=>!i.facturado),fac=base.filter(i=>i.facturado);
+    const l=this.estado==="pend"?pend:this.estado==="fact"?fac:base,edita=["admin","ingresos"].includes(miRol());
+    const sinDatos=pend.filter(i=>!pfNombre(i)||!pfCedula(i)).length;
+    this.kpis.replaceChildren(h("div",{class:"row",style:"gap:22px"},
+      h("div",null,h("div",{class:"small muted"},"Pendientes por facturar"),h("strong",{style:"font-size:18px"},`${pend.length} · ${fmt(sum(pend,"valor"))}`)),
+      h("div",null,h("div",{class:"small muted"},"Facturados"),h("strong",{style:"font-size:18px"},`${fac.length} · ${fmt(sum(fac,"valor"))}`)),
+      sinDatos?h("div",null,h("div",{class:"small muted"},"Pendientes sin nombre o cédula"),h("strong",{style:"font-size:18px;color:var(--warn,#b45309)"},String(sinDatos))):null));
+    for(const id of [...this.sel])if(!l.some(i=>i.id===id))this.sel.delete(id);
+    const pintarBarra=()=>{const n=this.sel.size;this.barra.hidden=!n;if(!n)return;const num=h("input",{placeholder:"Número de factura (opcional)",style:"max-width:220px"}),fe=h("input",{type:"date",value:hoy()});
+      const its=l.filter(i=>this.sel.has(i.id)),faltan=its.filter(i=>!pfNombre(i)||!pfCedula(i)).length,yaF=its.every(i=>i.facturado);
+      this.barra.replaceChildren(h("strong",null,`${n} ${n===1?"seleccionado":"seleccionados"} · ${fmt(sum(its,"valor"))}`),
+        yaF?h("button",{class:"sm",onclick:async()=>{await pfMarcar(its,{quitar:true});registrarActividad("Quitó facturado",`${n} ingresos`);this.sel.clear();toast("Vuelven a pendientes.")}},"Volver a pendiente")
+          :[num,fe,h("button",{class:"sm pri",onclick:async()=>{if(faltan)return toast(`${faltan} sin nombre o cédula: complétalos antes.`);await pfMarcar(its,{numero:num.value.trim(),fecha:fe.value});registrarActividad("Marcó facturado",`${n} ingresos · ${fmt(sum(its,"valor"))}`+(num.value.trim()?" · "+num.value.trim():""));this.sel.clear();toast(`${n} marcados como facturados.`)}},"Marcar facturados")],
+        h("button",{class:"sm",onclick:()=>{this.sel.clear();this.refresh()}},"Quitar selección"))};
+    if(!l.length){this.box.replaceChildren(tablaVacia(this.estado==="pend"?"No hay nada pendiente por facturar con estos filtros.":"No hay registros con estos filtros."));pintarBarra();return}
+    const todos=h("input",{type:"checkbox","aria-label":"Seleccionar todos",checked:l.every(i=>this.sel.has(i.id))?true:null,onchange:e=>{l.forEach(i=>e.target.checked?this.sel.add(i.id):this.sel.delete(i.id));this.refresh()}});
+    this.box.replaceChildren(h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,edita?h("th",null,todos):null,h("th",null,"Fecha"),h("th",{class:"v"},"Valor pagado"),h("th",null,"Trámite"),h("th",null,"Nombre completo"),h("th",null,"Cédula"),h("th",null,"Placa / detalle"),h("th",null,"Estado"))),
+      h("tbody",null,l.map(i=>{const n=pfNombre(i),c=pfCedula(i);
+        return h("tr",{class:"click"+(this.sel.has(i.id)?" sel":""),onclick:e=>{if(e.target.closest("input"))return;verPorFacturar(i)}},
+          edita?h("td",null,h("input",{type:"checkbox",checked:this.sel.has(i.id)?true:null,onchange:e=>{e.target.checked?this.sel.add(i.id):this.sel.delete(i.id);pintarBarra()}})):null,
+          h("td",null,fmtF(i.fecha)),h("td",{class:"v"},fmt(i.valor)),h("td",{class:"small"},i.descripcion),
+          h("td",null,n||h("span",{class:"chip warn"},"Falta nombre")),h("td",null,c||h("span",{class:"chip warn"},"Falta cédula")),h("td",{class:"small muted"},pfPlaca(i)),
+          h("td",null,i.facturado?h("span",{class:"chip ok"},"Facturado"+(i.facturado.numero?" · "+i.facturado.numero:"")):h("span",{class:"chip warn"},"Pendiente")))})),
+      h("tfoot",null,h("tr",null,edita?h("td"):null,h("td",null,h("strong",null,"Total")),h("td",{class:"v"},h("strong",null,fmt(sum(l,"valor")))),h("td",{colspan:5},`${l.length} ingresos`))))));
+    pintarBarra();
+  },
+  async descargar(){const l=this.filtrados().filter(i=>this.estado==="todos"||(this.estado==="pend"?!i.facturado:i.facturado));if(!l.length)return toast("No hay nada para descargar.");
+    const filas=[["Fecha","Valor pagado","Trámite","Nombre completo","Cédula","Placa / detalle","Estado","Factura","Fecha de factura","Marcado por"],
+      ...l.map(i=>[fmtF(i.fecha),Number(i.valor)||0,i.descripcion,pfNombre(i),pfCedula(i),pfPlaca(i),i.facturado?"Facturado":"Pendiente",i.facturado?.numero||"",i.facturado?fmtF(i.facturado.fecha):"",i.facturado?nombre(i.facturado.by):""])];
+    await excelAOA(`Por facturar ${this.estado==="pend"?"pendientes":this.estado==="fact"?"facturados":"todos"} ${hoy()}.xlsx`,"Por facturar",filas).catch(()=>toast("No se pudo generar el Excel."))}
+};
 VIEWS.liquidaciones={
   mount(el){
     asegurarLiq();asegurarFacturas();cargarIngresosFac();this.prev=[];
