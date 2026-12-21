@@ -248,7 +248,7 @@ async function comprimirPdf(blob){
 }
 const urls=new Map();
 async function urlSoporte(id){if(urls.has(id))return urls.get(id);const r=await sb.storage.from("soportes").createSignedUrl(id,3600);const u=r.data?.signedUrl||"";if(u)urls.set(id,u);return u}
-window.TES_URL_SOPORTE=id=>urlSoporte(id).catch(()=>"");
+window.TES_URL_SOPORTE=id=>urlSoporte(id).catch(()=>"");window.TES_COMPRIMIR=comprimir;
 window.TES_BORRAR_SOPORTES=async ids=>{const r=await sb.storage.from("soportes").remove(ids);if(r.error)throw new Error(r.error.message);ids.forEach(i=>urls.delete(i));return r.data||[]};
 const assets={
   async upload(blob,opt){let type=(opt&&opt.type)||blob.type;if(!EXT[type])throw E("unsupported_type","Tipo de archivo no permitido");
@@ -579,6 +579,7 @@ function registrarActividad(accion,detalle,extra){
 }
 
 /* ---------- conciliación ---------- */
+const FECHA_EXACTA_DESDE="2026-12-01";
 function conciliar(){
   const byMov=new Map(),recMov=new Map(),movById=new Map(S.movs.map(m=>[m.id,m]));
   const link=(m,tipo,r,auto)=>{byMov.set(m.id,{tipo,rec:r,auto});recMov.set(r.id,m.id)};
@@ -591,7 +592,9 @@ function conciliar(){
       if(r.anulado||recMov.has(r.id))continue; if(r.movId)continue;
       if((r.rechazados||[]).includes(m.id))continue;
       if(cents(r.valor)!==cents(m.valor))continue;
-      const d=Math.abs(diasEntre(m.fecha,r.fecha)); if(d<=6&&d<bd){bd=d;best=r}
+      /* desde diciembre de 2026 el soporte manda: solo se cruza con el movimiento del banco de la MISMA fecha que trae el soporte.
+         Antes se aceptaban hasta 6 días de diferencia, y eso cruzaba pagos iguales de días distintos. */
+      const d=Math.abs(diasEntre(m.fecha,r.fecha)),tope=(r.fecha>=FECHA_EXACTA_DESDE||m.fecha>=FECHA_EXACTA_DESDE)?0:6; if(d<=tope&&d<bd){bd=d;best=r}
     }
     if(best)link(m,t,best,true);
   }
@@ -912,7 +915,7 @@ function crearFilaPago(file,mov,onQuitar){
     if(R.mov){banco.replaceChildren(h("span",{class:"chip ok"},"Salida del banco del "+fmtF(R.mov.fecha)));return}
     const v=parseMonto(I.valor.value),f=I.fecha.value;if(!v||!f){banco.replaceChildren();return}
     const dup=S.pagos.find(p=>!p.anulado&&cents(p.valor)===cents(v)&&p.fecha===f&&norm(p.tercero)===norm(I.tercero.value));
-    const c=S.movs.find(m=>m.valor<0&&!S.conc.byMov.has(m.id)&&cents(m.valor)===cents(v)&&Math.abs(diasEntre(m.fecha,f))<=6);
+    const c=S.movs.find(m=>m.valor<0&&!S.conc.byMov.has(m.id)&&cents(m.valor)===cents(v)&&Math.abs(diasEntre(m.fecha,f))<=(f>=FECHA_EXACTA_DESDE||m.fecha>=FECHA_EXACTA_DESDE?0:6));
     banco.replaceChildren(dup?h("span",{class:"chip warn"},"Posible duplicado: ya hay un pago igual"):c?h("span",{class:"chip ok"},"Coincide con el banco del "+fmtF(c.fecha)):h("span",{class:"chip neu"},"Se cruzará cuando se cargue el banco"));
   };
   I.valor.addEventListener("input",verBanco);I.fecha.addEventListener("change",verBanco);I.tercero.addEventListener("change",verBanco);
@@ -1942,6 +1945,84 @@ function pfConceptosEditar(){
     try{await S.db.doc("conc_config/"+(PF.cfg?.id||"cfg_porfacturar")).set({tipo:"cfg_porfacturar",conceptos,updatedBy:S.uid,updatedAt:nowISO()});toast("Guardado.");cerrar()}catch(e){toast("No se pudo guardar.")}};
   cerrar=abrirModal("Qué ingresos se facturan aquí",h("div",{class:"stack"},h("p",{class:"small muted",style:"margin:0"},"Marca los conceptos de ingreso que se facturan uno a uno a la persona. MATRICULAS (clientes con liquidación) se factura desde Liquidaciones."),caja,h("div",{class:"row"},h("button",{class:"pri",onclick:guardar},"Guardar"))),{ancho:520});
 }
+/* ---- Traer trámites de Drive: recorre «3. SOPORTE DE INGRESOS / <año> / VENTA DE … / <mes> / dd - mm - aaaa», toma cada soporte de pago
+   que todavía no está en la app, lee el valor y la fecha del comprobante (y la cédula si hay foto del documento) y, después de revisar, los guarda como ingresos. ---- */
+const PF_CARPETAS=[[/inscrip.*runt(?!.*juan)/,"INSCRIPCIONES RUNT"],[/traspaso/,"TRASPASO"],[/duplicado/,"DUPLICADO"],[/prenda/,"INSCRIPCIÓN RUNT Y PRENDA"],[/matricula/,"MATRICULA PARTICULAR"],
+  [/cambio.*color|multicolor/,"CAMBIO COLOR"],[/soat/,"SOAT"],[/revocatoria/,"REVOCATORIA"],[/libertad/,"CERTIFICADO DE LIBERTAD Y TRADICIÓN"]];
+const RX_PLACA=/\b([A-Z]{3}\s?\d{2}[A-Z0-9]|\d{3}\s?[A-Z]{3})\b/gi;
+const pfToks=s=>norm(s).replace(/[^a-z ]/g," ").split(/\s+/).filter(w=>w.length>2&&!["del","las","los","pago","ced","cedula","jpg","jpeg","png","pdf","image","img","certificado","documento","whatsapp"].includes(w));
+const pfClaveArchivo=n=>String(n).replace(/\.[a-z0-9]+$/i,"").replace(/^\s*(cc|ced(ula)?|runt|documento)\s+/i,"").replace(/^\s*pago\s*(de\s*)?/i,"")
+  .replace(/\b(traspasos?|duplicados?|placa|matriculas?|prendas?|multicolor|cambio de color|certificado( de)? libertad y tra\w+|inscripci[oó]n|runt|soat|revocatoria)\b/gi," ").replace(/[_\-]+/g," ").replace(/\s+/g," ").trim();
+async function pfRaizDrive(dir,anio){
+  if(/^\s*(19|20)\d\d\s*$/.test(dir.name))return dir;
+  if(!/soporte.*ingreso|^\s*3\b/i.test(norm(dir.name))){for await(const [n,x] of dir.entries())if(x.kind==="directory"&&/soporte.*ingreso|^\s*3\s*[.\-_ ]/i.test(norm(n))){dir=x;break}}
+  for await(const [n,x] of dir.entries())if(x.kind==="directory"&&n.trim()===anio)return x;
+  throw new Error(`No encontré la carpeta «${anio}» dentro de «${dir.name}».`)}
+/* soportes de Drive desde una fecha: [{concepto, fecha (de la carpeta), carpeta, pagos:[{nombre,h}], docs:[{nombre,h}], placas, nombre}] */
+async function pfEscanearDrive(raiz,desde,av){
+  const out=[];const dirs=async d=>{const l=[];for await(const [n,x] of d.entries())if(x.kind==="directory")l.push([n,x]);return l};
+  for(const [nc,dc] of await dirs(raiz)){const con=PF_CARPETAS.find(([re])=>re.test(norm(nc)))?.[1];if(!con)continue;
+    const dias=[];const bajar=async(d,camino,nivel)=>{for(const [n,x] of await dirs(d)){const m=n.match(/^\s*(\d{1,2})\s*[-_.]\s*(\d{1,2})\s*[-_.]\s*(\d{4})/);
+      if(m){const f=`${m[3]}-${pad(m[2])}-${pad(m[1])}`;if(f>=desde)dias.push([f,x,camino+" / "+n])}
+      else if(nivel<3){/* las carpetas de meses anteriores a «desde» no se recorren */const nn=norm(n),mn=+(nn.match(/^\s*(\d{1,2})\s*[.\-_ ]/)||[])[1]||(MES_LARGO.findIndex(x=>nn.includes(norm(x)))+1);
+        if(/anterior/.test(nn)||(mn&&mn<+desde.slice(5,7)))continue;await bajar(x,camino+" / "+n,nivel+1)}}};
+    av?.(`Buscando en ${nc}…`);await bajar(dc,nc,0);
+    for(const [fecha,d,camino] of dias){const fs=[];for await(const [n,x] of d.entries())if(x.kind==="file"&&!/^desktop\.ini$|^~|\.tmp$/i.test(n))fs.push({nombre:n,h:x});
+      const pagos=fs.filter(f=>/^\s*pago/i.test(f.nombre)||/\bpago\b/i.test(f.nombre)),docs=fs.filter(f=>!pagos.includes(f));const ents=[];
+      const ent=k=>{const t=pfToks(k).join(" ");let e=ents.find(x=>t&&x.t&&(x.t===t||x.t.startsWith(t)||t.startsWith(x.t)));if(!e){e={t,nombre:k,pagos:[],docs:[]};ents.push(e)}return e};
+      for(const p of pagos){const k=pfClaveArchivo(p.nombre),pl=[...k.matchAll(RX_PLACA)].map(x=>x[1].replace(/\s/g,"").toUpperCase());
+        if(pl.length){ents.push({t:"",nombre:"",placas:pl,pagos:[p],docs:[]});continue}
+        const partes=k.split(/\s*,\s*|\s+y\s+/i).map(x=>x.replace(/\.(jpe?g|png|pdf)\b/gi," ").replace(/^\s*(ced(ula)?|cc)\s+/i,"").trim()).filter(x=>pfToks(x).length);const es=(partes.length?partes:[k]).map(ent);es.forEach(e=>e.pagos.push({...p,parte:es.length}))}
+      for(const dd of docs){const k=pfClaveArchivo(dd.nombre);if(!pfToks(k).length)continue;const pl=[...k.matchAll(RX_PLACA)].map(x=>x[1].toUpperCase());if(pl.length&&!pfToks(k.replace(RX_PLACA,"")).length)continue;ent(k).docs.push(dd)}
+      for(const e of ents)out.push({concepto:con,fecha,carpeta:camino,placas:e.placas||[],nombre:e.nombre?e.nombre.replace(/\.(jpe?g|png|pdf)\b/gi,"").trim().toUpperCase():"",pagos:e.pagos,docs:e.docs})}}
+  return out}
+/* ¿ya está en la app? Por el archivo de Drive ya importado, por la placa o por el nombre, con fecha cercana */
+function pfYaEsta(c){const k=c.pagos[0]?`${c.carpeta}/${c.pagos[0].nombre}`:"";const tn=pfToks(c.nombre);
+  return PF.ls.find(i=>{if(i.anulado)return false;if(k&&i.driveArchivo===k)return true;if(Math.abs(diasEntre(i.fecha,c.fecha))>12)return false;
+    const txt=pegado([i.tercero,i.detalle,i.facNombre].join(" ")).toUpperCase();if(c.placas.length&&c.placas.some(p=>txt.includes(p)))return true;
+    if(tn.length){const it=new Set(pfToks([i.tercero,i.facNombre].join(" ")));const n=tn.filter(w=>it.has(w)).length;return n>=Math.min(2,tn.length)&&n>0&&(tn.length>1||it.size<=2)}
+    return false})}
+const pfCedulaOCR=tx=>{const T=norm(tx);if(!/cedula|ciudadan|nuip|identidad|identificacion/.test(T))return "";
+  const c=[...new Set([...String(tx).matchAll(/(?:^|[^\d])(\d{1,3}(?:[.,]\d{3}){1,3}|\d{7,10})(?!\d)/g)].map(m=>m[1].replace(/\D/g,"")).filter(n=>n.length>=6&&n.length<=10&&!/^0/.test(n)))];
+  return c.length===1?c[0]:""};
+async function traerTramitesDrive(){
+  if(!TES_DRIVE.soportado())return toast("Esto funciona en Google Chrome o Microsoft Edge, en el computador que tiene Google Drive instalado.");
+  let cerrar=null,lista=[];const guard=await TES_DRIVE.guardada("ingresosdrive");
+  const desde=h("input",{type:"date",value:hoy().slice(0,7)+"-01"}),est=h("div",{class:"status info",hidden:true}),box=h("div",{class:"stack"});
+  const btn=h("button",{class:"pri",onclick:async()=>{let dir;try{dir=await (window.__pfDir||TES_DRIVE.carpeta("ingresosdrive"))}catch(e){if(e?.name!=="AbortError")toast("No se pudo abrir la carpeta.");return}
+    btn.disabled=true;est.hidden=false;est.className="status info";box.replaceChildren();
+    try{const raiz=await pfRaizDrive(dir,desde.value.slice(0,4));const todos=await pfEscanearDrive(raiz,desde.value,t=>est.textContent=t);
+      const nuevos=todos.filter(c=>!pfYaEsta(c));const sinPago=nuevos.filter(c=>!c.pagos.length),con=nuevos.filter(c=>c.pagos.length);
+      lista=[];let k=0;
+      for(const c of con){k++;est.textContent=`Leyendo comprobantes… ${k} de ${con.length}`;
+        let valor=0,fecha=c.fecha,ced="";try{const f=await c.pagos[0].h.getFile(),tp=tipoArchivo({name:c.pagos[0].nombre,type:f.type});let b=new Blob([f],{type:tp});if(tp.startsWith("image/"))b=await window.TES_COMPRIMIR(b);const r=await leerComprobante(new File([b],c.pagos[0].nombre,{type:b.type||tp}),()=>{});
+          if(r.valor)valor=Math.round(r.valor/(c.pagos[0].parte||1));if(r.fecha&&Math.abs(diasEntre(r.fecha,c.fecha))<=30)fecha=r.fecha}catch(e){console.warn("comprobante",e)}
+        for(const d of c.docs.slice(0,1)){try{const f=await d.h.getFile(),fl=new File([f],d.nombre,{type:tipoArchivo({name:d.nombre,type:f.type})});
+          let tx="";if(fl.type==="application/pdf"){tx=await textoPDF(fl);if(tx.replace(/\s/g,"").length<30)tx=await ocrImagen(await pdfAImagen(fl),()=>{})}else tx=await ocrImagen(await window.TES_COMPRIMIR(fl),()=>{});ced=pfCedulaOCR(tx)}catch(e){}}
+        lista.push({...c,valor,fechaPago:fecha,ced,incluir:!!valor})}
+      est.className="status ok";est.textContent=`${todos.length} soportes en Drive desde el ${fmtF(desde.value)}: ${todos.length-nuevos.length} ya estaban en la app y ${con.length} son nuevos`+(sinPago.length?`; ${sinPago.length} sin soporte de pago (no se traen).`:".");
+      pintar(sinPago)}
+    catch(e){est.className="status bad";est.textContent="Se detuvo: "+(e?.message||e)}finally{btn.disabled=false}}},"Buscar en Drive");
+  const pintar=sinPago=>{if(!lista.length){box.replaceChildren(sinPago.length?h("div",{class:"small muted"},"Sin soporte de pago: "+sinPago.map(c=>`${c.nombre||c.placas.join(", ")} (${fmtF(c.fecha)})`).join(", ")):tablaVacia("No hay trámites nuevos en Drive."));return}
+    const g=h("button",{class:"pri"});const cuenta=()=>{const n=lista.filter(c=>c.incluir).length;g.textContent=n?`Guardar ${n} ${n===1?"ingreso":"ingresos"}`:"Nada por guardar";g.disabled=!n};
+    g.onclick=async()=>{const L=lista.filter(c=>c.incluir);if(L.some(c=>!(c.valor>0)))return toast("Hay marcados sin valor.");g.disabled=true;let ok=0,mal=0;
+      for(const c of L){g.textContent=`Guardando ${ok+mal+1} de ${L.length}…`;try{let sop={};
+          try{const f=await c.pagos[0].h.getFile(),fl=new File([f],c.pagos[0].nombre,{type:tipoArchivo({name:c.pagos[0].nombre,type:f.type})});const up=await S.assets.upload(fl,{type:fl.type});sop={soporteId:up.id,soporteTipo:up.contentType,soporteNombre:c.pagos[0].nombre}}catch(e){}
+          await crearRegistro("ingreso",{fecha:c.fechaPago,valor:c.valor,tercero:c.nombre||c.placas.join(" - "),nit:c.ced||"",descripcion:c.concepto,detalle:"Drive: 3. SOPORTE DE INGRESOS / "+c.carpeta,driveArchivo:`${c.carpeta}/${c.pagos[0].nombre}`,movId:null,...sop});ok++}
+        catch(e){mal++;console.warn(e)}}
+      toast(mal?`Se guardaron ${ok}; ${mal} no se pudieron guardar.`:`Listo: ${ok} ingresos traídos de Drive. Ya salen en Por facturar.`);registrarActividad("Trajo trámites de Drive",`${ok} ingresos`);cerrar()};
+    const inp=(c,k,o={})=>h("input",{value:c[k]??"",style:o.w?`width:${o.w}`:"",type:o.type||"text",onchange:e=>{c[k]=o.num?Math.abs(parseMonto(e.target.value)||0):e.target.value.trim().toUpperCase();if(k==="valor"&&c.valor>0&&!c.incluir){c.incluir=true;pintar(sinPago)}}});
+    box.replaceChildren(h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,""),h("th",null,"Fecha del pago"),h("th",null,"Trámite"),h("th",null,"Nombre o placa"),h("th",null,"Cédula"),h("th",{class:"v"},"Valor"),h("th",null,"Soporte"))),
+      h("tbody",null,lista.map(c=>h("tr",null,h("td",null,h("input",{type:"checkbox",checked:c.incluir?true:null,onchange:e=>{c.incluir=e.target.checked;cuenta()}})),
+        h("td",null,inp(c,"fechaPago",{type:"date"})),h("td",{class:"small"},c.concepto),h("td",null,c.nombre?inp(c,"nombre",{w:"220px"}):c.placas.join(", ")),h("td",null,c.placas.length&&!c.nombre?"":inp(c,"ced",{w:"120px"})),
+        h("td",{class:"v"},inp(c,"valor",{w:"100px",num:1}),!c.valor?h("div",{class:"chip warn"},"No se leyó"):null),h("td",{class:"small muted"},c.pagos[0].nombre)))))),
+      sinPago.length?h("div",{class:"small muted"},"Sin soporte de pago (no se traen): "+sinPago.map(c=>`${c.nombre||c.placas.join(", ")} (${fmtF(c.fecha)})`).join(", ")):null,
+      h("p",{class:"small muted",style:"margin:0"},"La fecha es la del comprobante de pago. La cédula solo se llena cuando se lee con seguridad; si está vacía, la completas después en Por facturar."),h("div",{class:"row"},h("span",{style:"flex:1"}),g));cuenta()};
+  cerrar=abrirModal("Traer trámites de Drive",h("div",{class:"stack"},
+    h("p",{style:"margin:0"},"Revisa en Drive «3. SOPORTE DE INGRESOS» las carpetas de venta (inscripciones RUNT, traspasos, duplicados, prendas, matrículas, cambio de color, SOAT, revocatorias y libertad y tradición) y trae los soportes de pago que todavía no están en la app."),
+    h("div",{class:"small muted"},guard?`Carpeta de Drive: «${guard}».`:"La primera vez te pide la carpeta: en Google Drive G: → TRANSIAPP SAS elige «3. SOPORTE DE INGRESOS», presiona «Seleccionar carpeta» y luego «Permitir»."),
+    h("div",{class:"row"},h("span",{class:"small muted"},"Desde"),desde,btn),est,box),{ancho:1100});
+}
 VIEWS.porfacturar={estado:"pend",concepto:"",desde:"",hasta:"",busca:"",sel:new Set(),
   mount(el){asegurarPF();this.sel=new Set();
     const edita=["admin","ingresos"].includes(miRol());
@@ -1951,6 +2032,7 @@ VIEWS.porfacturar={estado:"pend",concepto:"",desde:"",hasta:"",busca:"",sel:new 
     const de=h("input",{type:"date",value:this.desde,title:"Desde",onchange:e=>{this.desde=e.target.value;this.refresh()}}),ha=h("input",{type:"date",value:this.hasta,title:"Hasta",onchange:e=>{this.hasta=e.target.value;this.refresh()}});
     const bu=h("input",{type:"search",placeholder:"Buscar nombre, cédula o placa",value:this.busca,oninput:e=>{this.busca=e.target.value;this.refresh()}});
     el.append(h("div",{class:"card stack"},h("div",{class:"row between"},h("h2",null,"Por facturar"),h("div",{class:"row",style:"gap:6px"},
+        edita?h("button",{type:"button",class:"sm pri",onclick:traerTramitesDrive},"Traer trámites de Drive"):null,
         esAdmin()?h("button",{type:"button",class:"sm",onclick:pfConceptosEditar},"Conceptos"):null,h("button",{type:"button",class:"sm pri",onclick:()=>this.descargar()},"Descargar en Excel"))),
       h("p",{class:"small muted",style:"margin:0"},"Ingresos de personas que se facturan uno a uno: inscripciones RUNT, traspasos, duplicados y demás trámites. Las liquidaciones de clientes no salen aquí. Toca una fila para completar nombre y cédula o marcarla facturada."),
       h("div",{class:"row",style:"gap:8px;flex-wrap:wrap"},est,this.conSel,h("span",{class:"small muted"},"Desde"),de,h("span",{class:"small muted"},"hasta"),ha,bu),
