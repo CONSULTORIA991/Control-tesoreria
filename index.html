@@ -835,12 +835,12 @@ async function ocrImagen(blob,onEstado){
   onEstado("Leyendo el comprobante…");
   const {data}=await tessWorker.recognize(blob);return data.text||"";
 }
-async function textoPDF(file){
+async function textoPDF(file,maxPag=2){
   const base="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/";
   await cargarScript(base+"pdf.worker.min.js");await cargarScript(base+"pdf.min.js");
   const lib=window.pdfjsLib;lib.GlobalWorkerOptions.workerSrc=base+"pdf.worker.min.js";
   const pdf=await lib.getDocument({data:new Uint8Array(await file.arrayBuffer())}).promise;let t="";
-  for(let n=1;n<=Math.min(pdf.numPages,2);n++){const pg=await pdf.getPage(n);const c=await pg.getTextContent();const filas={};
+  for(let n=1;n<=Math.min(pdf.numPages,maxPag);n++){const pg=await pdf.getPage(n);const c=await pg.getTextContent();const filas={};
     for(const it of c.items){if(!it.str)continue;const y=Math.round(it.transform[5]/3);(filas[y]??=[]).push(it)}
     t+=Object.keys(filas).sort((a,b)=>b-a).map(y=>filas[y].sort((a,b)=>a.transform[4]-b.transform[4]).map(i=>i.str).join(" ")).join("\n")+"\n"}
   return t;
@@ -2164,6 +2164,77 @@ VIEWS.liquidaciones={
 };
 
 /* ---- Banco ---- */
+/* ---- Revisar con el extracto en PDF (Bancolombia): lee saldo anterior, abonos, cargos, saldo actual y cada movimiento con su saldo;
+   comprueba que el extracto cuadre por dentro, lo compara con lo cargado en la app (misma fecha y valor) y deja agregar lo que falta. ---- */
+const nExt=s=>{const v=Number(String(s||"").replace(/[$\s,]/g,""));return isFinite(v)?Math.round(v*100)/100:null};
+function leerExtractoPDF(txt){
+  const P=txt.match(/DESDE:\s*(\d{4})\/(\d{1,2})\/(\d{1,2})\s+HASTA:\s*(\d{4})\/(\d{1,2})\/(\d{1,2})/i);if(!P)return null;
+  const desde=`${P[1]}-${pad(P[2])}-${pad(P[3])}`,hasta=`${P[4]}-${pad(P[5])}-${pad(P[6])}`;
+  const tot=re=>{const m=txt.match(re);return m?nExt(m[1]):null};
+  const r={desde,hasta,saldoAnt:tot(/SALDO\s+ANTERIOR\s*\$?\s*(-?[\d,]*\.\d{2})/i),abonos:tot(/TOTAL\s+ABONOS\s*\$?\s*(-?[\d,]*\.\d{2})/i),
+    cargos:tot(/TOTAL\s+CARGOS\s*\$?\s*(-?[\d,]*\.\d{2})/i),saldoAct:tot(/SALDO\s+ACTUAL\s*\$?\s*(-?[\d,]*\.\d{2})/i),movs:[]};
+  for(const linea of txt.split("\n")){const m=linea.trim().match(/^(\d{1,2})\/(\d{1,2})\s+(.*?)\s+(-?[\d,]*\.\d{2})\s+(-?[\d,]*\.\d{2})$/);if(!m)continue;
+    const mes=+m[2],anio=mes>+P[5]?+P[4]-1:+P[4];
+    r.movs.push({fecha:`${anio}-${pad(mes)}-${pad(m[1])}`,desc:m[3].replace(/\s+/g," ").trim(),valor:nExt(m[4]),saldo:nExt(m[5])})}
+  return r}
+async function revisarExtracto(file,box){
+  const msg=t=>box.replaceChildren(h("div",{class:"status info"},t));msg("Leyendo el extracto…");
+  let E;try{E=leerExtractoPDF(await textoPDF(file,60))}catch(e){E=null}
+  if(!E||!E.movs.length){box.replaceChildren(h("div",{class:"status bad"},"No pude leer el extracto. Debe ser el PDF del estado de cuenta de Bancolombia (el que trae «DESDE … HASTA …», el resumen y los movimientos con saldo)."));return}
+  /* 1. el extracto por dentro: cada saldo debe ser el anterior más el movimiento (si no, se leyó mal una línea) */
+  const c=x=>Math.round(x*100),rotos=[];let prev=E.saldoAnt;
+  for(const m of E.movs){if(prev!=null&&c(prev+m.valor)!==c(m.saldo))rotos.push(m);prev=m.saldo}
+  const abE=E.movs.filter(m=>m.valor>0).reduce((s,m)=>s+m.valor,0),caE=-E.movs.filter(m=>m.valor<0).reduce((s,m)=>s+m.valor,0);
+  const leidoOk=!rotos.length&&c(abE)===c(E.abonos)&&c(caE)===c(E.cargos)&&c(E.saldoAnt+E.abonos-E.cargos)===c(E.saldoAct);
+  /* 2. lo cargado en la app en esas fechas */
+  msg("Comparando con los movimientos cargados en la app…");
+  const ini=E.movs[0].fecha<E.desde?E.movs[0].fecha:E.desde,fin=E.hasta,meses=[];for(let m=ini.slice(0,7);m<=fin.slice(0,7);m=addMes(m,1))meses.push(m);
+  const enMem=[addMes(S.mes,-1),S.mes,addMes(S.mes,1)];let app=S.movs.filter(m=>meses.includes(String(m.fecha).slice(0,7))&&enMem.includes(String(m.fecha).slice(0,7)));
+  try{const otros=meses.filter(m=>!enMem.includes(m));for(let i=0;i<otros.length;i+=30){const s=await S.db.collection("banco").where("mes","in",otros.slice(i,i+30)).get();s.docs.forEach(d=>app.push(...(d.data().movs||[])))}}
+  catch(e){box.replaceChildren(h("div",{class:"status bad"},"No pude leer los movimientos de la app de esas fechas. Intenta de nuevo."));return}
+  const dIni=E.movs[0].fecha,dFin=E.movs.at(-1).fecha;app=app.filter(m=>m.fecha>=dIni&&m.fecha<=dFin);
+  /* 3. cruce: misma fecha y valor; luego mismo valor con hasta 3 días de diferencia */
+  const libres=new Set(app),par=new Map();
+  for(const m of E.movs){const a=[...libres].find(x=>x.fecha===m.fecha&&c(Number(x.valor))===c(m.valor));if(a){libres.delete(a);par.set(m,a)}}
+  const otraFecha=[];for(const m of E.movs){if(par.has(m))continue;const a=[...libres].find(x=>c(Number(x.valor))===c(m.valor)&&Math.abs(diasEntre(x.fecha,m.fecha))<=3);if(a){libres.delete(a);par.set(m,a);otraFecha.push([m,a])}}
+  const faltan=E.movs.filter(m=>!par.has(m)),sobran=[...libres];
+  const abA=app.filter(m=>m.valor>0).reduce((s,m)=>s+Number(m.valor),0),caA=-app.filter(m=>m.valor<0).reduce((s,m)=>s+Number(m.valor),0);
+  const mes=E.hasta.slice(0,7),mesCompleto=E.desde<=mes+"-01";let salA=null;try{salA=mesCompleto?await saldoAnterior(mes):null}catch(e){}
+  /* el saldo con que la app empieza el mes siguiente debe ser el saldo actual del extracto */
+  const sig=addMes(mes,1),finMes=E.hasta===new Date(Date.UTC(+mes.slice(0,4),+mes.slice(5,7),0)).toISOString().slice(0,10);let salSig=null;try{salSig=finMes?await saldoAnterior(sig):null}catch(e){}
+  /* 4. resultado */
+  const fila=(lab,ext,ap,dif)=>h("tr",null,h("td",null,lab),h("td",{class:"v"},ext!=null?fmt(ext):"—"),h("td",{class:"v"},ap!=null?fmt(ap):"—"),
+    h("td",{class:"v"},ap==null||ext==null?"—":c(dif)===0?h("span",{class:"chip ok"},"Cuadra"):h("span",{class:"neg"},fmt(dif))));
+  const finA=salSig!=null?salSig:salA!=null?salA+abA-caA:null;
+  const tabla=l=>h("div",{class:"tbl",style:"max-height:300px;overflow:auto"},h("table",null,h("thead",null,h("tr",null,h("th",null,"Fecha"),h("th",null,"Descripción"),h("th",{class:"v"},"Valor"),h("th",{class:"v"},"Saldo en el extracto"))),
+    h("tbody",null,l.map(m=>h("tr",null,h("td",null,fmtF(m.fecha)),h("td",null,m.desc||"—"),h("td",{class:"v "+(m.valor<0?"neg":"pos")},fmt(m.valor)),h("td",{class:"v"},m.saldo!=null?fmt(m.saldo):""))))));
+  const btn=h("button",{class:"pri"},`Agregar los ${faltan.length} movimientos que faltan`);
+  btn.onclick=async()=>{btn.disabled=true;btn.textContent="Agregando…";const up=rid(),cnt={},porMes={};
+    for(const m of faltan){const k=`${m.fecha}|${m.valor.toFixed(2)}|${norm(m.desc)}|extracto`;cnt[k]=(cnt[k]||0)+1;(porMes[m.fecha.slice(0,7)]??=[]).push({id:hash(k+"#"+cnt[k]),fecha:m.fecha,valor:m.valor,desc:m.desc,ref:""})}
+    try{for(const [ms,l] of Object.entries(porMes))await S.db.doc(`banco/${ms}_${up}_0`).set({mes:ms,uploadId:up,archivo:file.name,origen:"extracto",creadoPor:S.uid,creadoEn:nowISO(),movs:l});
+      registrarActividad("Agregó movimientos desde el extracto",`${faltan.length} movimientos · ${file.name}`,{uploadId:up});toast(`Listo: se agregaron ${faltan.length} movimientos.`);
+      S.ultimaCarga={ids:new Set(Object.values(porMes).flat().map(m=>m.id)),archivo:file.name,at:nowISO()};setTimeout(()=>revisarExtracto(file,box),2500)}
+    catch(e){toast("No se pudieron agregar. Intenta de nuevo.");btn.disabled=false;btn.textContent="Reintentar"}};
+  const saldoBtn=esAdmin()&&mesCompleto&&E.saldoAnt!=null&&(salA==null||c(salA)!==c(E.saldoAnt))?h("button",{class:"sm",onclick:async ev=>{ev.currentTarget.disabled=true;
+    try{await guardarCatalogo({saldos:{...cat().saldos,[mes]:E.saldoAnt}});registrarActividad("Fijó saldo inicial del banco",`${mesNombre(mes)} · ${fmt(E.saldoAnt)} (del extracto)`);toast("Saldo guardado.");revisarExtracto(file,box)}catch(e){toast("No se pudo guardar el saldo.")}}},`Usar ${fmt(E.saldoAnt)} como saldo al empezar ${mesNombre(mes).toLowerCase()}`):null;
+  box.replaceChildren(h("div",{class:"stack"},
+    h("div",{class:"small muted"},`Extracto «${file.name}»: del ${fmtF(E.desde)} al ${fmtF(E.hasta)}, ${E.movs.length} movimientos.`),
+    leidoOk?h("div",{class:"status ok"},"El extracto cuadra por dentro: saldo anterior + abonos − cargos = saldo actual, y cada línea suma bien."):
+      h("div",{class:"status warn"},`Ojo: el extracto no cuadró por dentro${rotos.length?` (${rotos.length} líneas no suman con el saldo; la primera es del ${fmtF(rotos[0].fecha)} por ${fmt(rotos[0].valor)})`:""}. Puede que alguna línea no se haya leído bien; revisa antes de agregar.`),
+    h("div",{class:"tbl"},h("table",null,h("thead",null,h("tr",null,h("th",null,""),h("th",{class:"v"},"Extracto"),h("th",{class:"v"},"App"),h("th",{class:"v"},"Diferencia"))),
+      h("tbody",null,fila("Saldo anterior",E.saldoAnt,salA,(salA??0)-E.saldoAnt),fila("Ingresos (abonos)",E.abonos,abA,abA-E.abonos),fila("Egresos (cargos)",E.cargos,caA,caA-E.cargos),fila("Saldo final",E.saldoAct,finA,(finA??0)-E.saldoAct)))),
+    !mesCompleto?h("div",{class:"small muted"},"El extracto no empieza el día 1, así que no comparo el saldo anterior con el de la app; sí los movimientos."):
+      salA==null?h("div",{class:"small muted"},"La app no tiene saldo inicial para este mes, por eso el saldo sale con «—»."):null,
+    saldoBtn?h("div",{class:"row"},saldoBtn,h("span",{class:"small muted"},"Corrige el saldo del banco con el que trae el extracto.")):null,
+    salSig!=null&&E.saldoAct!=null&&c(salSig)!==c(E.saldoAct)?h("div",{class:"status warn row"},h("span",null,`La app empieza ${mesNombre(sig).toLowerCase()} con ${fmt(salSig)}, pero el extracto cierra ${mesNombre(mes).toLowerCase()} con ${fmt(E.saldoAct)} (diferencia ${fmt(salSig-E.saldoAct)}).`),
+      esAdmin()?h("button",{class:"sm pri",onclick:async ev=>{ev.currentTarget.disabled=true;try{await guardarCatalogo({saldos:{...cat().saldos,[sig]:E.saldoAct}});registrarActividad("Fijó saldo inicial del banco",`${mesNombre(sig)} · ${fmt(E.saldoAct)} (saldo final del extracto de ${mesNombre(mes)})`);toast("Saldo guardado.");revisarExtracto(file,box)}catch(e){toast("No se pudo guardar el saldo.")}}},`Empezar ${mesNombre(sig).toLowerCase()} con ${fmt(E.saldoAct)}`):null):null,
+    !app.length?h("div",{class:"status warn small"},"La app no tiene ningún movimiento de estas fechas. Si los agregas, el informe de ese mes se armará con estos movimientos (sin soportes cruzados) en vez del resumen que ya estaba guardado."):null,
+    faltan.length?h("div",{class:"stack"},h("h3",{style:"margin:8px 0 0"},`Faltan en la app: ${faltan.length} movimientos · ingresos ${fmt(faltan.filter(m=>m.valor>0).reduce((s,m)=>s+m.valor,0))} · egresos ${fmt(faltan.filter(m=>m.valor<0).reduce((s,m)=>s+m.valor,0))}`),tabla(faltan),h("div",{class:"row"},btn))
+      :h("div",{class:"status ok"},"No falta ningún movimiento: todo lo del extracto ya está en la app."),
+    otraFecha.length?h("details",null,h("summary",{class:"small"},`${otraFecha.length} movimientos están en la app con otra fecha (hasta 3 días de diferencia); se toman como cargados.`),
+      h("div",{class:"small muted"},otraFecha.map(([m,a])=>`${fmt(m.valor)}: extracto ${fmtF(m.fecha)}, app ${fmtF(a.fecha)}`).join(" · "))):null,
+    sobran.length?h("div",{class:"stack"},h("h3",{style:"margin:8px 0 0"},`Están en la app pero no en el extracto: ${sobran.length}`),
+      h("div",{class:"status warn small"},"Pueden ser movimientos repetidos o cargados con otro valor. Revísalos en la lista de movimientos de abajo."),tabla(sobran)):null))}
 VIEWS.banco={
   mount(el){
     this.st={rows:null,headers:[],data:[],map:{},modo:"valor",invertir:false,archivo:""};
@@ -2173,6 +2244,9 @@ VIEWS.banco={
     el.append(this.resumenCarga,h("div",{class:"card"},h("h2",null,"Cargar movimientos del banco"),
       h("p",{class:"muted small",style:"margin:0 0 10px"},"Sube el archivo de movimientos que descargas del banco (CSV o Excel). Si vuelves a subir fechas que ya habías cargado, la app solo toma lo que falta: nada se duplica. Las columnas del CSV se recuerdan para la próxima vez."),
       h("div",{class:"drop"},h("label",{class:"f",for:"b-file"},"Archivo del banco",fileIn)),this.area),
+      h("div",{class:"card"},h("h2",null,"Revisar con el extracto (PDF)"),
+        h("p",{class:"muted small",style:"margin:0 0 10px"},"Sube el estado de cuenta en PDF del mes. La app revisa que el saldo anterior, los ingresos, los egresos y el saldo final coincidan con lo cargado, y te muestra los movimientos que faltan para agregarlos."),
+        h("div",{class:"drop"},h("label",{class:"f",for:"b-ext"},"Extracto en PDF",h("input",{type:"file",id:"b-ext",accept:".pdf,application/pdf",onchange:e=>{const f=e.target.files[0];if(f)revisarExtracto(f,this.ext)}}))),this.ext=h("div")),
       h("div",{class:"card"},h("h3",{id:"bc"},"Cargas"),this.cargas),
       h("div",{class:"card"},h("h3",{id:"bm"},"Movimientos"),this.movs));
   },
